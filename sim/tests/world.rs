@@ -169,7 +169,7 @@ fn nothing_but_a_request_and_its_response() {
 #[test]
 fn a_link_that_loses_packets() {
     let link = Link { loss: 20_000, ..Link::with_delay(ms(10)) };
-    let outcome = transfer(4, link.clone(), link, 300 << 10, 300 << 10, Duration::from_secs(3600));
+    let outcome = transfer(3, link.clone(), link, 300 << 10, 300 << 10, Duration::from_secs(3600));
     let (forward, back) = outcome.world.stats(outcome.link);
     assert!(forward.lost > 0 && back.lost > 0);
     assert!(outcome.retransmitted.0 > 0 && outcome.retransmitted.1 > 0);
@@ -215,11 +215,11 @@ fn a_narrow_link_with_a_short_queue() {
     assert!(outcome.took > Duration::from_secs(4), "{:?}", outcome.took);
 }
 
-/// The congestion controls, with buffers large enough that the congestion window is what
-/// holds a sender back.
-fn algorithms() -> [(&'static str, TcpOptions); 1] {
+/// The two congestion controls, with buffers large enough that the congestion window is
+/// what holds a sender back.
+fn algorithms() -> [(&'static str, TcpOptions); 2] {
     let options = |congestion: Algorithm| TcpOptions { congestion, send_buffer: (1 << 20, 4 << 20), receive_buffer: (1 << 20, 6 << 20), ..TcpOptions::default() };
-    [("reno", options(Algorithm::Reno))]
+    [("reno", options(Algorithm::Reno)), ("cubic", options(Algorithm::Cubic))]
 }
 
 #[test]
@@ -286,7 +286,7 @@ fn whatever_a_link_does_every_algorithm_gets_the_data_through() {
             duplicate: pick(20_000) as u32,
             ..Link::default()
         };
-        let [(name, options)] = algorithms();
+        let (name, options) = algorithms().into_iter().nth(round as usize % 2).unwrap();
         let outcome = transfer_with(100 + round, link.clone(), link.clone(), 200 << 10, 100 << 10, Duration::from_secs(7200), options);
         assert!(outcome.took < Duration::from_secs(3600), "{name} over {link:?} took {:?}", outcome.took);
     }

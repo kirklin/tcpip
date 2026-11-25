@@ -589,13 +589,17 @@ impl Congestion for Fixed {
 
 #[test]
 fn may_18_the_congestion_control_can_be_chosen() {
-    let mut flow = Flow::new(true, false, TcpOptions::default());
-    assert_eq!(flow.stream.info().congestion, "reno");
-    flow.write(12);
-    assert_eq!(flow.sent_numbers().len(), 10);
-    flow.at(100);
-    flow.ack(10, &[]);
-    assert_eq!(flow.sent_numbers(), [10, 11]);
+    assert_eq!(Flow::new(true, false, TcpOptions::default()).stream.info().congestion, "cubic");
+    for (algorithm, name) in [(Algorithm::Reno, "reno"), (Algorithm::Cubic, "cubic")] {
+        let mut flow = Flow::new(true, false, TcpOptions { congestion: algorithm, ..TcpOptions::default() });
+        assert_eq!(flow.stream.info().congestion, name);
+        // Each of them starts with the same window and lets data flow.
+        flow.write(12);
+        assert_eq!(flow.sent_numbers().len(), 10, "{name}");
+        flow.at(100);
+        flow.ack(10, &[]);
+        assert_eq!(flow.sent_numbers(), [10, 11], "{name}");
+    }
     // One of the application's own.
     let fixed = Algorithm::Other(Arc::new(|mss| Box::new(Fixed(3 * mss))));
     let mut flow = Flow::new(true, false, TcpOptions { congestion: fixed, ..TcpOptions::default() });
@@ -606,4 +610,36 @@ fn may_18_the_congestion_control_can_be_chosen() {
     flow.ack(2, &[]);
     assert_eq!(flow.sent_numbers(), [3, 4]);
     assert_eq!(flow.stream.info().congestion_window, 3000);
+}
+
+#[test]
+fn cubic_takes_three_tenths_off_its_window_and_a_timeout_sets_it_back_to_one_segment() {
+    let mut flow = Flow::new(true, false, TcpOptions::default());
+    flow.write(10);
+    flow.sent();
+    flow.at(100);
+    for right in 2..=4 {
+        flow.ack(0, &[(1, right)]);
+    }
+    assert_eq!(flow.sent_numbers(), [0]);
+    assert_eq!(flow.stream.info().slow_start_threshold, 7000, "seven tenths of what was outstanding (RFC 9438, section 4.6)");
+    for right in 5..=10 {
+        flow.ack(0, &[(1, right)]);
+    }
+    flow.at(200);
+    flow.ack(10, &[]);
+    let info = flow.stream.info();
+    assert_eq!((info.in_flight, info.recoveries), (0, 1));
+    // The repair ends at the threshold, and the last acknowledgment takes the window a
+    // first step up its curve.
+    assert!((7000..7200).contains(&info.congestion_window), "{info:?}");
+    // Nothing comes back for what is sent next: the probe, then the timeout.
+    flow.write(7);
+    assert_eq!(flow.sent_numbers().len(), 7);
+    flow.at(1500);
+    let info = flow.stream.info();
+    // Seven tenths again, of the window the timeout found; timeouts that follow it on the
+    // same data leave the threshold where it is.
+    assert!(info.timeouts >= 1 && (4900..5040).contains(&info.slow_start_threshold), "{info:?}");
+    assert!(info.bytes_retransmitted >= 2000 && info.congestion_window <= 2000, "{info:?}");
 }

@@ -1,11 +1,13 @@
 //! Congestion control: how much a connection may have in flight, and how fast it may send.
 
+mod cubic;
 mod prr;
 mod reno;
 
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use cubic::Cubic;
 pub use prr::Prr;
 pub use reno::Reno;
 
@@ -172,8 +174,10 @@ pub type Build = Arc<dyn Fn(u32) -> Box<dyn Congestion> + Send + Sync>;
 #[derive(Clone, Default)]
 pub enum Algorithm {
     /// Reno (RFC 5681).
-    #[default]
     Reno,
+    /// CUBIC (RFC 9438), leaving slow start by HyStart++ (RFC 9406).
+    #[default]
+    Cubic,
     /// An algorithm of the application's own.
     Other(Build),
 }
@@ -182,6 +186,7 @@ impl std::fmt::Debug for Algorithm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Algorithm::Reno => "Reno",
+            Algorithm::Cubic => "Cubic",
             Algorithm::Other(_) => "Other",
         })
     }
@@ -192,6 +197,7 @@ impl Algorithm {
     pub fn build(&self, mss: u32) -> Box<dyn Congestion> {
         match self {
             Algorithm::Reno => Box::new(Reno::new(mss)),
+            Algorithm::Cubic => Box::new(Cubic::new(mss)),
             Algorithm::Other(build) => build(mss),
         }
     }
