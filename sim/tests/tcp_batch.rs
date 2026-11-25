@@ -1,6 +1,7 @@
 //! Segments larger than a packet. Coming in: packets of one connection that follow one
 //! another in a batch are handled as one segment, as if the device had joined them. Going
-//! out: a device that cuts segments itself gets up to 64 KiB at once.
+//! out: a device that cuts segments itself gets up to 64 KiB at once, and no connection
+//! fills the queue of a device.
 
 use bytes::Bytes;
 use tcpip::tcp::Algorithm;
@@ -321,4 +322,30 @@ fn data_in_more_pieces_than_a_packet_refers_to_goes_in_several_segments() {
     peer.send(&mut script, ACK, b"");
     let packets = handed(&mut script, &mut peer);
     assert_eq!(packets.iter().map(|(_, segment)| segment.data.len()).collect::<Vec<_>>(), [400]);
+}
+
+#[test]
+fn a_connection_does_not_fill_the_queue_of_its_device() {
+    // A connection with a round trip of 100 ms: its rate is far below two packets a
+    // millisecond.
+    let mut script = Script::new();
+    let connection = TcpOptions { congestion: Algorithm::Reno, pacing: false, send_buffer: (1 << 20, 4 << 20), ..TcpOptions::default() };
+    let listener = script.stack.tcp_listen(Local::Port(80), ListenOptions { connection, ..ListenOptions::default() }).unwrap();
+    let mut peer = Peer::v4(80);
+    peer.send(&mut script, Flags::SYN, b"");
+    peer.expect(&mut script);
+    script.sleep(std::time::Duration::from_millis(100));
+    peer.send(&mut script, ACK, b"");
+    let stream = now(now(listener.accept()).unwrap().accept()).unwrap();
+    // Ten packets may go by the window. Nobody takes packets from the port: after two the
+    // connection waits.
+    let mut data = Bytes::from(vec![5u8; 30_000]);
+    assert_eq!(stream.try_send(&mut data), Ok(30_000));
+    assert_eq!(script.port.waiting(), 2);
+    assert_eq!(stream.info().in_flight, 2920);
+    // The device takes them, and the connection goes on until the window is full.
+    script.collect();
+    let packets = handed(&mut script, &mut peer);
+    assert_eq!(packets.len(), 10);
+    assert_eq!((script.port.waiting(), stream.info().in_flight), (0, 14_600));
 }

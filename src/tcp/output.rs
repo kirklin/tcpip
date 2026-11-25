@@ -17,6 +17,7 @@ use super::seq::narrow;
 use super::{State, Tuple};
 use crate::error::Error;
 use crate::ip::{self, Context, Egress, Path};
+use crate::port::Owner;
 use crate::stats::DropReason;
 use crate::time::Instant;
 use crate::wire::protocol;
@@ -25,6 +26,8 @@ use crate::wire::tcp::{self, Flags, Options};
 /// How many pieces the payload of a packet may lie in. A device takes 1,024 pieces in one
 /// write; the header of the packet is one, and xtun puts one of its own in front.
 const MAX_PIECES: usize = 1022;
+/// The most a connection may have waiting in the output queues, whatever its rate.
+const MAX_QUEUED: u64 = 1 << 20;
 
 /// How many resets a second the stack sends for segments that belong to no connection.
 const RESET_RATE: u64 = 1000;
@@ -293,6 +296,7 @@ fn transmit(context: &mut Context<'_>, conn: &mut Tcb, path: &Path, mut load: Lo
         let kind = if tuple.remote.is_ipv4() { GsoKind::Tcp4 { ecn: false } } else { GsoKind::Tcp6 { ecn: false } };
         egress.gso = Some(Gso { kind, segment_size: conn.snd.mss as u16, header_len: 0 });
     }
+    egress.owner = Some(Owner::Connection { flow: conn.flow.clone(), shard: conn.shard, id: conn.id });
     let _ = emit(context, path, &tuple, head, body, egress);
 
     let seq_len = load.len + u64::from(load.syn) + u64::from(load.fin);
@@ -378,6 +382,25 @@ fn segment_limit(conn: &Tcb, path: &Path) -> u64 {
     }
     let headers = (headers_len(conn.tuple.remote.ip()) + tcp::MAX_OPTIONS_LEN) as u64;
     ((65_535 - headers) / mss).max(1) * mss
+}
+
+/// Whether the connection may put more into the output queues. A connection that has a
+/// millisecond's worth of its rate waiting there, two segments at least, waits until the
+/// device has taken half of it: the queue never fills with the data of one connection.
+fn queue_room(conn: &Tcb, segment: u64) -> bool {
+    let limit = (conn.send_rate().unwrap_or(0) / 1000).clamp(2 * segment, MAX_QUEUED.max(2 * segment));
+    let flow = &conn.flow;
+    if flow.queued.load(Ordering::Acquire) < limit {
+        return true;
+    }
+    flow.resume_at.store(limit / 2, Ordering::Release);
+    flow.waiting.store(true, Ordering::Release);
+    // The device may have taken the packets in between.
+    if flow.queued.load(Ordering::Acquire) <= limit / 2 {
+        flow.waiting.store(false, Ordering::Release);
+        return true;
+    }
+    false
 }
 
 /// Cuts a segment that is to go out down to `most` bytes of data, keeping whole packets
@@ -567,6 +590,9 @@ pub(crate) fn run(context: &mut Context<'_>, conn: &mut Tcb) {
                 load
             };
             if load.len > 0 {
+                if !queue_room(conn, most) {
+                    break;
+                }
                 // No more at once than the pace lets out in one go.
                 let Some(burst) = paced(conn, now) else { break };
                 shorten(&mut load, burst, mss);

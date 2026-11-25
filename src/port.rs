@@ -13,7 +13,9 @@ use crate::ip::{self, Context};
 use crate::stack::{IfaceState, Stack};
 use crate::sync::Mutex;
 use crate::sync::atomic::{AtomicUsize, Ordering};
+use crate::tcp::conn::Flow;
 use crate::tcp::demux::Batch;
+use crate::tcp::shard::ConnId;
 use crate::time::Instant;
 
 /// How many packets [`Port::output`] hands over at a time.
@@ -82,6 +84,24 @@ pub(crate) struct Queued {
     pub gso: Option<Gso>,
     /// The memory counted for the packet while it waits.
     pub charge: u32,
+    /// The connection the packet belongs to, if it is one that counts what it has waiting.
+    pub owner: Option<Owner>,
+}
+
+/// Whom a packet in an output queue belongs to: whoever counts what it has waiting there.
+#[derive(Clone, Debug)]
+pub(crate) enum Owner {
+    /// A connection, and where it lives.
+    Connection { flow: Arc<Flow>, shard: u32, id: ConnId },
+}
+
+impl Owner {
+    /// Counts `bytes` more as waiting.
+    pub fn queued(&self, bytes: u64) {
+        match self {
+            Owner::Connection { flow, .. } => flow.queued.fetch_add(bytes, Ordering::AcqRel),
+        };
+    }
 }
 
 impl Queued {
@@ -186,6 +206,7 @@ impl Port {
         let inner = &self.stack.inner;
         let port = &self.state.ports[self.index];
         let mut batch = Vec::new();
+        let mut resumed: Vec<(u32, ConnId)> = Vec::new();
         while port.len() > 0 {
             port.take(&mut batch);
             if batch.is_empty() {
@@ -200,6 +221,27 @@ impl Port {
                 self.state.counters.sent(len);
                 inner.stats.total.sent(len);
                 inner.memory.release(u64::from(packet.charge));
+                match packet.owner {
+                    Some(Owner::Connection { flow, shard, id }) => {
+                        // A connection that stopped because too much of its data waited here
+                        // goes on once enough of it is gone.
+                        let left = flow.queued.fetch_sub(len as u64, Ordering::AcqRel) - len as u64;
+                        if flow.waiting.load(Ordering::Acquire) && left <= flow.resume_at.load(Ordering::Acquire) && flow.waiting.swap(false, Ordering::AcqRel) {
+                            resumed.push((shard, id));
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if !resumed.is_empty() {
+                let mut context = Context::new(inner, now);
+                for (shard, id) in resumed.drain(..) {
+                    let mut shard = context.shard(shard as usize);
+                    if let Some(conn) = shard.take(id) {
+                        shard.settle(&mut context, conn);
+                    }
+                }
+                context.finish();
             }
         }
     }

@@ -17,7 +17,7 @@ use xtun_wire::{Checksum, Gso};
 
 use crate::address::{scope_v4, scope_v6, valid_source_v4, valid_source_v6};
 use crate::error::{Error, Result};
-use crate::port::{Data, Queued, Received};
+use crate::port::{Data, Owner, Queued, Received};
 use crate::stack::{Config, Iface, Inner};
 use crate::stats::DropReason;
 use crate::tcp::demux::Batch;
@@ -413,6 +413,9 @@ pub(crate) struct Egress {
     /// Whether the memory of `body` is counted by whoever sends it. The body of a packet that
     /// nobody counts is counted while it waits in the output queue.
     pub counted: bool,
+    /// The connection the packet belongs to, if it counts what it has waiting in the output
+    /// queues.
+    pub owner: Option<Owner>,
 }
 
 impl Egress {
@@ -432,6 +435,7 @@ impl Egress {
             gso: None,
             port: 0,
             counted: false,
+            owner: None,
         }
     }
 
@@ -524,7 +528,7 @@ pub(crate) fn send(context: &mut Context<'_>, path: &Path, mut egress: Egress) -
         other => other,
     };
     let gso = egress.gso.map(|gso| Gso { header_len: (transport + transport_len) as u16, ..gso });
-    let packet = Queued { head, body: std::mem::take(&mut egress.body), checksum, gso, charge: 0 };
+    let packet = Queued { head, body: std::mem::take(&mut egress.body), checksum, gso, charge: 0, owner: egress.owner.take() };
     push(context, iface, egress.port, egress.counted, packet);
     Ok(())
 }
@@ -534,11 +538,15 @@ pub(crate) fn send(context: &mut Context<'_>, path: &Path, mut egress: Egress) -
 pub(crate) fn push(context: &mut Context<'_>, iface: &Iface, port: usize, counted: bool, mut packet: Queued) {
     let port = &iface.state.ports[port % iface.state.ports.len()];
     // What nobody holds back at its source is held back here.
-    if !counted && port.len() >= QUEUE_LIMIT {
+    if !counted && packet.owner.is_none() && port.len() >= QUEUE_LIMIT {
         return context.dropped(DropReason::QueueFull);
     }
-    packet.charge = if counted { packet.head.len() } else { packet.len() } as u32;
+    let len = packet.len();
+    packet.charge = if counted { packet.head.len() } else { len } as u32;
     context.inner.memory.charge(u64::from(packet.charge));
+    if let Some(owner) = &packet.owner {
+        owner.queued(len as u64);
+    }
     if let Some(waker) = port.push(packet) {
         context.wakers.push(waker);
     }

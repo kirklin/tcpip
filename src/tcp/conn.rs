@@ -19,6 +19,7 @@ use super::{Info, State, TcpOptions, Tuple};
 use crate::error::Error;
 use crate::ip::{Context, Path};
 use crate::random::Keys;
+use crate::sync::atomic::{AtomicBool, AtomicU64};
 use crate::time::Instant;
 use crate::wire::{ipv4, ipv6, tcp};
 
@@ -180,6 +181,18 @@ pub(crate) struct SendHalf {
     pub last_sent: Option<Instant>,
 }
 
+/// What a connection has waiting in the output queues of the ports, shared with the packets
+/// that wait there.
+#[derive(Debug, Default)]
+pub(crate) struct Flow {
+    /// How many bytes of its packets wait.
+    pub queued: AtomicU64,
+    /// The connection has stopped sending until the device has taken some of them.
+    pub waiting: AtomicBool,
+    /// How many bytes may still wait when it goes on.
+    pub resume_at: AtomicU64,
+}
+
 /// What a connection has counted.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Counted {
@@ -236,6 +249,8 @@ pub(crate) struct Tcb {
     pub peer_mss: u32,
     /// The port of the interface the packets of the connection leave through.
     pub port: usize,
+    /// What waits in the output queues for the connection.
+    pub flow: Arc<Flow>,
     /// The label of the flow, for IPv6.
     pub flow_label: u32,
     /// Who waits for data to read.
@@ -370,6 +385,7 @@ impl Tcb {
             pmtu: mtu,
             peer_mss: u32::MAX,
             port: 0,
+            flow: Arc::default(),
             flow_label: 0,
             read_waker: None,
             write_waker: None,
