@@ -8,7 +8,7 @@ use super::recv::{Chunks, Taken};
 use super::seq::{before, widen};
 use super::{State, Tuple, output, recovery};
 use crate::error::Error;
-use crate::ip::Context;
+use crate::ip::{Context, Local};
 use crate::stats::DropReason;
 use crate::time::Instant;
 use crate::wire::tcp::{Flags, Options};
@@ -37,6 +37,8 @@ pub(crate) struct Segment {
     /// The interface and the port it arrived on.
     pub interface: u32,
     pub port: usize,
+    /// Why its packet counts as local.
+    pub local: Local,
 }
 
 impl Segment {

@@ -96,7 +96,8 @@ pub struct Traffic {
 pub struct TcpCounts {
     /// Packets with a TCP segment that arrived for the stack.
     pub packets_received: u64,
-    /// Segments handed to connections.
+    /// Segments handed to connections: packets of one connection that followed one another
+    /// in a batch count once.
     pub segments_received: u64,
     /// Segments sent, each as often as it was sent.
     pub segments_sent: u64,

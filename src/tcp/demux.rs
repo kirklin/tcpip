@@ -25,21 +25,59 @@ struct Piece<'a> {
     /// The sum of the pseudo header and the TCP header, when the checksum is still to be
     /// checked: the payload is summed while it is copied.
     sum: Option<Sum>,
+    /// How many packets the bytes stand for.
+    packets: u32,
 }
 
-/// A segment of a batch.
+/// A segment of a batch: one packet, or several of one connection that follow one another
+/// and are joined.
 struct Entry<'a> {
     segment: Segment,
-    /// The payload that is still to be copied.
-    piece: Option<Piece<'a>>,
+    /// The options as they lie in the header of its packets.
+    options: &'a [u8],
+    /// The payload that is still to be copied, packet by packet.
+    pieces: SmallVec<[Piece<'a>; 1]>,
+    /// Whether a packet that follows may be joined to it: it carries data that the device
+    /// has not joined itself, and nothing but an acknowledgment besides.
+    open: bool,
+    /// Whether its payload is memory that was handed over.
+    handed: bool,
 }
 
-/// The TCP segments of a batch of frames, whose payloads are copied in one go.
+/// How long a joined segment may become.
+const JOINED_LIMIT: u64 = 65_535;
+/// How far back in a batch the segment of the same connection is looked for.
+const JOIN_REACH: usize = 8;
+
+/// The TCP segments of a batch of frames. Packets of one connection that follow one another
+/// become one segment, as a device that joins them would hand them over: the sequence
+/// numbers continue, the acknowledgment and the options are the same, and no flag but ACK
+/// and PSH is set.
 #[derive(Default)]
 pub(crate) struct Batch<'a> {
     entries: Vec<Entry<'a>>,
     /// How many bytes of payload are to be copied.
     lent: usize,
+}
+
+/// A segment with the header of `segment` that starts `offset` bytes into it and has no
+/// payload yet.
+fn part_of(segment: &Segment, offset: u64, flags: Flags) -> Segment {
+    Segment {
+        tuple: segment.tuple,
+        seq: segment.seq.wrapping_add(offset as u32),
+        ack: segment.ack,
+        flags,
+        window: segment.window,
+        options: segment.options,
+        payload: Chunks::new(),
+        len: 0,
+        packets: 0,
+        tos: segment.tos,
+        interface: segment.interface,
+        port: segment.port,
+        local: segment.local,
+    }
 }
 
 impl<'a> Batch<'a> {
@@ -80,7 +118,9 @@ impl<'a> Batch<'a> {
             tos: packet.tos,
             interface: packet.iface.id,
             port: packet.port,
+            local: packet.local,
         };
+        let options = &bytes[tcp::HEADER_LEN..header.header_len];
         let pseudo = || packet.pseudo(bytes.len());
         // Memory that was handed over is kept as it is, unless a copy would keep much less.
         let handed = match &packet.origin {
@@ -102,16 +142,44 @@ impl<'a> Batch<'a> {
                 sum.filter(|_| !data.is_empty())
             }
         };
-        let mut entry = Entry { segment, piece: None };
+        let only_data = header.flags.without(Flags::PSH) == Flags::ACK && !data.is_empty() && packet.gso.is_none();
+        // The segment this one continues, if it does: the last one of its connection.
+        let before = self.entries.iter().enumerate().rev().take(JOIN_REACH).find(|(_, entry)| entry.segment.tuple == segment.tuple).filter(|(_, entry)| {
+            let earlier = &entry.segment;
+            only_data
+                && entry.open
+                && entry.handed == handed.is_some()
+                && earlier.seq.wrapping_add(earlier.len as u32) == segment.seq
+                && earlier.ack == segment.ack
+                && entry.options == options
+                && earlier.len + segment.len <= JOINED_LIMIT
+                && (earlier.tos, earlier.interface, earlier.port) == (segment.tos, segment.interface, segment.port)
+        });
+        let index = match before.map(|(index, _)| index) {
+            Some(index) => {
+                let joined = &mut self.entries[index].segment;
+                joined.len += segment.len;
+                joined.packets += 1;
+                joined.flags = header.flags;
+                joined.window = header.window;
+                index
+            }
+            None => {
+                self.entries.push(Entry { segment, options, pieces: SmallVec::new(), open: only_data, handed: handed.is_some() });
+                self.entries.len() - 1
+            }
+        };
+        let entry = &mut self.entries[index];
+        // A segment that is pushed ends what is joined: the peer wants it handed on.
+        entry.open &= !header.flags.contains(Flags::PSH);
         match handed {
             Some(chunk) => entry.segment.payload.push(chunk),
             None if data.is_empty() => {}
             None => {
                 self.lent += data.len();
-                entry.piece = Some(Piece { lent: data, sum });
+                entry.pieces.push(Piece { lent: data, sum, packets });
             }
         }
-        self.entries.push(entry);
     }
 
     /// Copies what has to be copied, checks what is still to be checked, and hands the
@@ -123,22 +191,41 @@ impl<'a> Batch<'a> {
         let mut segments = Vec::with_capacity(self.entries.len());
         let mut packer = Packer::new(&context.inner.pool, self.lent);
         let mut packed = Vec::new();
-        for piece in self.entries.iter().filter_map(|entry| entry.piece.as_ref()) {
+        for piece in self.entries.iter().flat_map(|entry| &entry.pieces) {
             packed.push(packer.put(piece.lent));
         }
         let blocks = packer.finish();
         let mut packed = packed.into_iter();
         for entry in self.entries {
-            let mut segment = entry.segment;
-            if let Some(piece) = entry.piece {
+            if entry.pieces.is_empty() {
+                segments.push(entry.segment);
+                continue;
+            }
+            // The pieces become one segment. A piece whose checksum is wrong is left out,
+            // and what follows it is a segment of its own.
+            let whole = entry.segment;
+            let mut offset = 0;
+            let mut segment = part_of(&whole, 0, whole.flags);
+            for piece in entry.pieces {
                 let (place, sum) = packed.next().expect("every piece was copied");
+                let len = piece.lent.len() as u64;
                 if piece.sum.is_some_and(|header| header.combine(sum).fold() != 0xffff) {
                     context.dropped(DropReason::TransportChecksum);
-                    continue;
+                    if segment.len > 0 {
+                        segment.flags = Flags::ACK;
+                        segments.push(segment);
+                    }
+                    segment = part_of(&whole, offset + len, whole.flags);
+                } else {
+                    blocks.take_into(place, &mut |chunk| segment.payload.push(chunk));
+                    segment.len += len;
+                    segment.packets += piece.packets;
                 }
-                blocks.take_into(place, &mut |chunk| segment.payload.push(chunk));
+                offset += len;
             }
-            segments.push(segment);
+            if segment.len > 0 {
+                segments.push(segment);
+            }
         }
         context.inner.stats.tcp.segments_received.fetch_add(segments.len() as u64, Ordering::Relaxed);
         dispatch(context, segments);
