@@ -6,9 +6,11 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 publish = false
-description = "What an IP stack in user space is built on: the headers of IP, ICMP, TCP, UDP, Ethernet and the protocols of the link, read and written field by field"
+description = "What an IP stack in user space is built on: headers, time, and random numbers that follow from a seed"
 
 [dependencies]
+rand_chacha = "0.10"
+siphasher = "1"
 smallvec = "1.15"
 xtun-wire = "0.1.0"
 
