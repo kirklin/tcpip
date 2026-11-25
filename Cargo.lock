@@ -392,6 +392,7 @@ dependencies = [
 name = "tcpip"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "proptest",
  "rand_chacha",
  "siphasher",

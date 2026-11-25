@@ -6,9 +6,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 publish = false
-description = "What an IP stack in user space is built on: headers, time, and random numbers that follow from a seed"
+description = "What an IP stack in user space is built on: headers, buffers, time, and random numbers that follow from a seed"
 
 [dependencies]
+bytes = "1.12"
 rand_chacha = "0.10"
 siphasher = "1"
 smallvec = "1.15"
