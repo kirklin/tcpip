@@ -1,6 +1,6 @@
 //! Loss recovery as the sender of data: RACK-TLP (RFC 8985), duplicate acknowledgments
-//! without SACK (RFC 6582, RFC 3042), proportional rate reduction (RFC 9937), and the
-//! congestion controls.
+//! without SACK (RFC 6582, RFC 3042), proportional rate reduction (RFC 9937), F-RTO (RFC
+//! 5682), reductions that are taken back (RFC 2883, RFC 3522), and the congestion controls.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -143,7 +143,7 @@ fn three_reports_of_later_data_send_what_is_missing_again_at_once() {
     flow.ack(10, &[]);
     let info = flow.stream.info();
     assert_eq!((info.congestion_window, info.slow_start_threshold, info.in_flight, info.bytes_acked), (5000, 5000, 0, 10_000));
-    assert_eq!((info.recoveries, info.bytes_retransmitted), (1, 1000));
+    assert_eq!((info.recoveries, info.spurious_recoveries, info.bytes_retransmitted), (1, 0, 1000));
 }
 
 #[test]
@@ -309,6 +309,54 @@ fn a_probe_that_arrives_twice_reduces_nothing() {
     assert!(info.congestion_window >= 10_000);
 }
 
+// Reductions that turn out to have been needless.
+
+#[test]
+fn a_repair_that_a_duplicate_report_shows_to_have_been_needless_is_undone() {
+    let mut flow = Flow::new(true, false, reno());
+    flow.write(10);
+    flow.sent();
+    flow.at(100);
+    for right in 2..=4 {
+        flow.ack(0, &[(1, right)]);
+    }
+    assert_eq!(flow.sent_numbers(), [0]);
+    assert_eq!(flow.stream.info().slow_start_threshold, 5000);
+    // The first segment was only late: it arrives, and then its copy does.
+    flow.at(105);
+    flow.ack(4, &[]);
+    flow.at(200);
+    flow.ack(4, &[(0, 1)]);
+    let info = flow.stream.info();
+    assert_eq!((info.spurious_recoveries, info.duplicates_reported, info.slow_start_threshold), (1, 1, u32::MAX));
+    assert!(info.congestion_window >= 10_000, "{info:?}");
+    assert_eq!(flow.sent(), []);
+}
+
+#[test]
+fn a_repair_that_a_timestamp_shows_to_have_been_needless_is_undone() {
+    let mut flow = Flow::new(true, true, reno());
+    flow.write(10);
+    let original = flow.peer.ts_recent;
+    flow.sent();
+    flow.at(100);
+    for right in 2..=4 {
+        flow.ack(0, &[(1, right)]);
+    }
+    assert_eq!(flow.sent_numbers(), [0]);
+    assert_ne!(flow.peer.ts_recent, original, "the copy carries a later timestamp");
+    // An acknowledgment of everything that echoes the timestamp of the first copies: it
+    // was sent before the second copy of the first segment could have arrived.
+    flow.at(105);
+    let mut all = flow.peer.segment(&flow.script, ACK, b"");
+    all.ack = flow.base.wrapping_add(10 * MSS);
+    all.options.timestamp = Some((flow.peer.timestamp(&flow.script), original));
+    flow.script.inject(&all.build());
+    let info = flow.stream.info();
+    assert_eq!((info.spurious_recoveries, info.slow_start_threshold, info.in_flight), (1, u32::MAX, 0));
+    assert!(info.congestion_window >= 10_000, "{info:?}");
+}
+
 // Timeouts.
 
 #[test]
@@ -354,21 +402,61 @@ fn a_peer_that_throws_away_what_it_reported_gets_it_again() {
 }
 
 #[test]
-fn after_a_timeout_the_rest_goes_again_as_the_window_opens() {
+fn a_timeout_that_was_needless_sends_nothing_again_but_the_first_segment() {
+    // F-RTO (RFC 5682), on a connection without SACK. Ten segments are sent; their
+    // acknowledgments are late.
     let mut flow = Flow::new(false, false, reno());
     flow.write(12);
     assert_eq!(flow.sent_numbers().len(), 10);
     assert_eq!(flow.sent_until(300), [(300, 0)], "the timeout");
     let info = flow.stream.info();
     assert_eq!((info.timeouts, info.congestion_window, info.slow_start_threshold), (1, 1000, 5000));
-    // Each acknowledgment opens the window by a segment, as in slow start, and what
-    // follows the first segment goes again before anything new.
+    // The acknowledgment of the first segment: new data goes out, two segments of it.
+    flow.at(350);
+    flow.ack(1, &[]);
+    assert_eq!(flow.sent_numbers(), [10, 11]);
+    // The acknowledgment of the second, which was never sent again: the timeout was not
+    // needed. The window is what it was.
+    flow.ack(2, &[]);
+    assert_eq!(flow.sent(), []);
+    let info = flow.stream.info();
+    assert_eq!((info.spurious_recoveries, info.slow_start_threshold, info.bytes_retransmitted), (1, u32::MAX, 1000));
+    assert!(info.congestion_window >= 10_000, "{info:?}");
+    flow.ack(12, &[]);
+    assert_eq!(flow.sent(), []);
+    assert_eq!(flow.stream.info().in_flight, 0);
+}
+
+#[test]
+fn a_timeout_that_was_needed_goes_on_to_send_the_rest_again() {
+    let mut flow = Flow::new(false, false, reno());
+    flow.write(12);
+    flow.sent();
+    assert_eq!(flow.sent_until(300), [(300, 0)]);
+    flow.at(400);
+    flow.ack(1, &[]);
+    assert_eq!(flow.sent_numbers(), [10, 11]);
+    // A duplicate acknowledgment answers the new data: the segments before it are lost.
+    flow.at(500);
+    flow.ack(1, &[]);
+    assert_eq!(flow.sent_numbers(), [1]);
+    assert_eq!(flow.stream.info().spurious_recoveries, 0);
+    // From here on the window opens as in slow start: a segment more for every segment
+    // that is acknowledged.
+    flow.ack(2, &[]);
+    assert_eq!(flow.sent_numbers(), [2]);
+    assert_eq!(flow.stream.info().congestion_window, 3000);
+}
+
+#[test]
+fn a_timeout_with_nothing_new_to_send_sends_the_rest_again() {
+    let mut flow = Flow::new(false, false, reno());
+    flow.write(5);
+    flow.sent();
+    assert_eq!(flow.sent_until(300), [(300, 0)]);
     flow.at(400);
     flow.ack(1, &[]);
     assert_eq!(flow.sent_numbers(), [1, 2]);
-    flow.ack(2, &[]);
-    assert_eq!(flow.sent_numbers(), [3, 4]);
-    assert_eq!(flow.stream.info().congestion_window, 3000);
 }
 
 // Without SACK: duplicate acknowledgments (RFC 6582).
@@ -483,7 +571,7 @@ impl Congestion for Fixed {
     fn on_sent(&mut self, _now: Instant, _bytes: u32, _sender: &Sender) {}
     fn on_ack(&mut self, _now: Instant, _sample: &RateSample, _sender: &Sender) {}
     fn on_congestion(&mut self, _now: Instant, _event: CongestionEvent, _sender: &Sender) {}
-    fn on_recovered(&mut self, _now: Instant) {}
+    fn on_recovered(&mut self, _now: Instant, _undone: bool) {}
     fn on_idle(&mut self, _now: Instant, _idle: Duration) {}
 
     fn window(&self) -> u32 {

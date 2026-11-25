@@ -187,6 +187,8 @@ pub(crate) struct Counted {
     pub timeouts: u32,
     /// How often the connection began to repair a loss.
     pub recoveries: u32,
+    /// How often a reduction of the window was taken back.
+    pub spurious: u32,
     /// How often the peer reported data that arrived twice.
     pub duplicates_reported: u32,
 }
@@ -567,6 +569,7 @@ impl Tcb {
             bytes_lost: self.counted.bytes_lost,
             timeouts: self.counted.timeouts,
             recoveries: self.counted.recoveries,
+            spurious_recoveries: self.counted.spurious,
             duplicates_reported: self.counted.duplicates_reported,
             reordering: clamp(self.snd.loss.reordering),
             delivery_rate: self.snd.rate.latest,

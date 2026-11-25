@@ -11,7 +11,7 @@ use super::congestion::{CongestionEvent, Lost, RateSample};
 use super::conn::Tcb;
 use super::input::Segment;
 use super::send::{Dropped, Sent, Tally};
-use super::seq::widen;
+use super::seq::{before, widen};
 use crate::ip::Context;
 use crate::time::Instant;
 use crate::wire::tcp::Flags;
@@ -94,6 +94,19 @@ pub(crate) struct Recovery {
     pub no_probe: bool,
     /// A round trip was measured since the last probe.
     pub rtt_since_probe: bool,
+    /// The timeout may yet turn out to have been needless (RFC 5682).
+    pub frto: bool,
+    /// Output is to send new data before anything else.
+    pub frto_new: bool,
+    /// Nothing that counts as lost is sent again before the next acknowledgment.
+    pub hold_lost: bool,
+    /// The first outstanding offset when the reduction that may be undone was made.
+    pub undo: Option<u64>,
+    /// How many bytes were sent again since and not reported as duplicates; none before
+    /// anything was sent again.
+    pub undo_retrans: Option<u64>,
+    /// The timestamp of the first packet that was sent again since.
+    pub retrans_stamp: Option<u32>,
     /// How many bytes duplicate acknowledgments stand for, on a connection whose peer does
     /// not report what it has received.
     pub reno_sacked: u64,
@@ -123,6 +136,12 @@ impl Recovery {
             probe_due: false,
             no_probe: false,
             rtt_since_probe: true,
+            frto: false,
+            frto_new: false,
+            hold_lost: false,
+            undo: None,
+            undo_retrans: None,
+            retrans_stamp: None,
             reno_sacked: 0,
             hold: None,
         }
@@ -239,21 +258,52 @@ fn detect(conn: &mut Tcb, now: Instant, duplicate_reported: bool, dropped: &mut 
 
 /// Starts the repair of a loss: the congestion control reduces its window.
 fn enter_recovery(conn: &mut Tcb, now: Instant, flight: (u64, u64), event: CongestionEvent) {
-    let nxt = conn.snd.nxt;
+    let (una, nxt) = (conn.snd.una, conn.snd.nxt);
     let loss = &mut conn.snd.loss;
     loss.phase = Phase::Recovery;
     loss.reduced = true;
     loss.high = nxt;
+    loss.undo = Some(una);
+    loss.undo_retrans = None;
+    loss.retrans_stamp = None;
     loss.probe_end = None;
     conn.counted.recoveries += 1;
     let view = conn.view(flight);
     conn.snd.cc.on_congestion(now, event, &view);
 }
 
+/// Whether the reduction of the window may be taken back: everything that was sent again
+/// was reported as a duplicate (RFC 2883), or the acknowledgment echoes a timestamp from
+/// before anything was sent again and so answers a first copy (RFC 3522).
+fn may_undo(conn: &Tcb, echo: Option<u32>) -> bool {
+    conn.snd.loss.undo.is_some() && (conn.snd.loss.undo_retrans == Some(0) || answers_original(conn, echo))
+}
+
+/// Whether the timestamp an acknowledgment echoes is from before anything was sent again.
+fn answers_original(conn: &Tcb, echo: Option<u32>) -> bool {
+    matches!((conn.snd.loss.retrans_stamp, echo), (Some(stamp), Some(echo)) if before(echo, stamp))
+}
+
+/// Takes back the reduction of the window, and with `unmark` also that anything counts as
+/// lost.
+fn undo(conn: &mut Tcb, now: Instant, unmark: bool) {
+    if unmark {
+        conn.snd.records.unmark_lost();
+    }
+    conn.snd.cc.on_recovered(now, true);
+    conn.counted.spurious += 1;
+    let loss = &mut conn.snd.loss;
+    loss.undo = None;
+    loss.undo_retrans = None;
+    loss.retrans_stamp = None;
+}
+
 /// Ends a repair: everything that was outstanding when it began is acknowledged.
-fn finish(conn: &mut Tcb, now: Instant) {
-    if std::mem::take(&mut conn.snd.loss.reduced) {
-        conn.snd.cc.on_recovered(now);
+fn finish(conn: &mut Tcb, now: Instant, echo: Option<u32>) {
+    if may_undo(conn, echo) {
+        undo(conn, now, false);
+    } else if std::mem::take(&mut conn.snd.loss.reduced) {
+        conn.snd.cc.on_recovered(now, false);
         let loss = &mut conn.snd.loss;
         if loss.reorder_persist > 0 {
             loss.reorder_persist -= 1;
@@ -268,8 +318,47 @@ fn finish(conn: &mut Tcb, now: Instant) {
     // repair are echoes of it: they start no new one.
     loss.hold = (!sack && una == loss.high).then_some(una);
     loss.phase = Phase::Open;
+    loss.frto = false;
+    loss.frto_new = false;
     loss.reno_sacked = 0;
+    loss.retrans_stamp = None;
     conn.snd.dupacks = 0;
+}
+
+/// An acknowledgment while the connection repairs a timeout (RFC 5682, section 3.1, in the
+/// variant for connections that are told what arrived).
+fn in_loss(conn: &mut Tcb, now: Instant, tally: &Tally, advanced: bool, duplicate: bool, echo: Option<u32>) {
+    let recovered = conn.snd.una >= conn.snd.loss.high;
+    if advanced && may_undo(conn, echo) {
+        undo(conn, now, true);
+        finish(conn, now, None);
+        return;
+    }
+    if conn.snd.loss.frto {
+        if tally.original_delivered && !tally.retransmitted_acked {
+            // Data that was never sent again has arrived: not everything was lost, and the
+            // acknowledgments that were waited for are coming in (step 3.b).
+            undo(conn, now, true);
+            finish(conn, now, None);
+            return;
+        }
+        let nxt = conn.snd.nxt;
+        let loss = &mut conn.snd.loss;
+        if nxt > loss.high {
+            // New data was sent, and this is how the peer answers it: a duplicate or a
+            // report of data behind a gap says that the loss was real (step 3.a).
+            if tally.sacked > 0 || duplicate {
+                loss.frto = false;
+            }
+        } else if advanced && !recovered {
+            // The first acknowledgment after the timeout moves on: new data goes out before
+            // anything else is sent again (step 2.b).
+            loss.frto_new = true;
+        }
+    }
+    if recovered {
+        finish(conn, now, echo);
+    }
 }
 
 /// What an acknowledgment that is acceptable does to the sending half of a connection: it
@@ -292,8 +381,12 @@ pub(crate) fn on_ack(context: &mut Context<'_>, conn: &mut Tcb, ack: u64, seg: &
         _ => None,
     };
     let reports = Reports::of(conn, seg, ack);
+    conn.snd.loss.hold_lost = false;
 
     let mut tally = Tally::new(now, echo.map(|echo| (echo, conn.ts_offset)), conn.snd.rtt.min(), conn.snd.loss.fack);
+    if conn.snd.loss.frto {
+        tally.original_below = conn.snd.loss.high;
+    }
     let mut data_acked = 0;
     if advanced {
         conn.snd.records.acknowledge(ack, &mut tally);
@@ -382,8 +475,14 @@ pub(crate) fn on_ack(context: &mut Context<'_>, conn: &mut Tcb, ack: u64, seg: &
         loss.reordering_seen = true;
         loss.reordering = loss.reordering.max(distance);
     }
-    if reports.duplicate.is_some() {
+    if let Some((left, right)) = reports.duplicate {
         conn.counted.duplicates_reported += 1;
+        if let (Some(marker), Some(again)) = (loss.undo, loss.undo_retrans)
+            && right <= prior_una
+            && right > marker
+        {
+            loss.undo_retrans = Some(again.saturating_sub(right - left));
+        }
     }
 
     // The answer to a probe (RFC 8985, section 7.4.2).
@@ -403,13 +502,25 @@ pub(crate) fn on_ack(context: &mut Context<'_>, conn: &mut Tcb, ack: u64, seg: &
         }
     }
 
+    let mut hold_marking = false;
     let mut dropped = Vec::new();
     match conn.snd.loss.phase {
-        // A timeout is repaired once everything that was outstanding is acknowledged.
-        Phase::Loss if una >= conn.snd.loss.high => finish(conn, now),
+        Phase::Loss => {
+            in_loss(conn, now, &tally, advanced, duplicate, echo);
+        }
         Phase::Recovery if advanced => {
             if una >= conn.snd.loss.high {
-                finish(conn, now);
+                finish(conn, now, echo);
+            } else if answers_original(conn, echo) {
+                // The hole was filled by data that was late, as the timestamp shows. While
+                // copies are on their way nothing more counts as lost; once none is, the
+                // loss was none.
+                if conn.snd.records.retransmitted == 0 {
+                    undo(conn, now, true);
+                    finish(conn, now, None);
+                } else {
+                    hold_marking = true;
+                }
             } else if !conn.sack {
                 // The acknowledgment took the first hole and stops at the next (RFC 6582,
                 // section 3.2, step 3).
@@ -418,9 +529,18 @@ pub(crate) fn on_ack(context: &mut Context<'_>, conn: &mut Tcb, ack: u64, seg: &
         }
         _ => {}
     }
+    if conn.snd.loss.phase != Phase::Loss && conn.snd.loss.undo.is_some() && conn.snd.loss.undo_retrans == Some(0) {
+        // Every packet that was sent again has arrived twice: nothing was lost.
+        undo(conn, now, false);
+        if conn.snd.loss.phase == Phase::Recovery {
+            finish(conn, now, None);
+        }
+    }
 
     if conn.sack {
-        detect(conn, now, reports.duplicate.is_some(), &mut dropped);
+        if !hold_marking {
+            detect(conn, now, reports.duplicate.is_some(), &mut dropped);
+        }
     } else if matches!(conn.snd.loss.phase, Phase::Open | Phase::Disorder) && conn.snd.dupacks >= DUP_THRESH && conn.snd.records.lost == 0 {
         // The first packet that is outstanding.
         conn.snd.records.lose_first(mss, &mut dropped);
@@ -435,7 +555,7 @@ pub(crate) fn on_ack(context: &mut Context<'_>, conn: &mut Tcb, ack: u64, seg: &
                 // to repair.
                 let view = conn.view(flight);
                 conn.snd.cc.on_congestion(now, CongestionEvent::Loss, &view);
-                conn.snd.cc.on_recovered(now);
+                conn.snd.cc.on_recovered(now, false);
             }
             let disorder = conn.snd.records.sacked > 0 || conn.snd.loss.reno_sacked > 0;
             conn.snd.loss.phase = if disorder { Phase::Disorder } else { Phase::Open };
@@ -496,10 +616,11 @@ pub(crate) fn reorder_timeout(context: &mut Context<'_>, conn: &mut Tcb) {
 }
 
 /// What a retransmission timeout does to what is outstanding (RFC 6298, section 5; RFC
-/// 8985, section 6.3). `first` says that this is not one more timeout in a row.
+/// 8985, section 6.3; RFC 5682, section 3.1, step 1). `first` says that this is not one
+/// more timeout in a row.
 pub(crate) fn on_timeout(context: &mut Context<'_>, conn: &mut Tcb, first: bool) {
     let now = context.now;
-    let nxt = conn.snd.nxt;
+    let (una, nxt) = (conn.snd.una, conn.snd.nxt);
     // A handshake has nothing in flight to halve: its timeout halves the window the
     // connection would have started with.
     let flight = if conn.is_synchronized() { conn.flight() } else { (u64::from(conn.snd.cc.window()), 0) };
@@ -516,6 +637,11 @@ pub(crate) fn on_timeout(context: &mut Context<'_>, conn: &mut Tcb, first: bool)
     conn.snd.records.lose_on_timeout(wait, now, &mut dropped);
     report_lost(conn, now, &mut dropped, flight);
     let loss = &mut conn.snd.loss;
+    // The timeout is looked into before everything goes again, unless it interrupts a
+    // repair that is under way.
+    loss.frto = !first || una >= loss.high;
+    loss.frto_new = false;
+    loss.hold_lost = false;
     loss.phase = Phase::Loss;
     loss.high = nxt;
     loss.reno_sacked = 0;
@@ -525,6 +651,9 @@ pub(crate) fn on_timeout(context: &mut Context<'_>, conn: &mut Tcb, first: bool)
     loss.wait = Wait::Timeout;
     loss.timer_base = now;
     if first {
+        loss.undo = Some(una);
+        loss.undo_retrans = None;
+        loss.retrans_stamp = None;
         loss.reduced = true;
     }
     let view = conn.view(flight);
@@ -548,7 +677,14 @@ fn resend_without_reduction(conn: &mut Tcb) {
     let loss = &mut conn.snd.loss;
     loss.phase = Phase::Loss;
     loss.high = nxt;
+    loss.frto = false;
+    loss.frto_new = false;
+    loss.hold_lost = false;
     loss.probe_end = None;
+    // Nothing was reduced for this, so there is nothing to take back either.
+    loss.undo = None;
+    loss.undo_retrans = None;
+    loss.retrans_stamp = None;
 }
 
 /// How long after sending the connection probes for the loss of the end of a flight (RFC

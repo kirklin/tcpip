@@ -124,8 +124,11 @@ pub trait Congestion: Send {
     }
     /// The path showed congestion.
     fn on_congestion(&mut self, now: Instant, event: CongestionEvent, sender: &Sender);
-    /// Everything that was outstanding when the congestion showed is acknowledged.
-    fn on_recovered(&mut self, now: Instant);
+    /// Everything that was outstanding when the congestion showed is acknowledged. `undone`
+    /// says that the congestion turned out not to have been one: what it changed is put
+    /// back. That may be found out after the repair has ended, so this may be called with
+    /// `undone` after it was called without.
+    fn on_recovered(&mut self, now: Instant, undone: bool);
     /// The connection sends again after sending nothing for `idle`, which is longer than its
     /// retransmission timeout.
     fn on_idle(&mut self, now: Instant, idle: Duration);

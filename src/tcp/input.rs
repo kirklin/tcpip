@@ -119,7 +119,7 @@ fn syn_sent(context: &mut Context<'_>, conn: &mut Tcb, seg: Segment) {
             // section 3.1).
             let view = conn.view((u64::from(conn.snd.cc.window()), 0));
             conn.snd.cc.on_congestion(context.now, CongestionEvent::Timeout { repeated: false }, &view);
-            conn.snd.cc.on_recovered(context.now);
+            conn.snd.cc.on_recovered(context.now, false);
         }
         established(context, conn);
         conn.ack.needed = true;

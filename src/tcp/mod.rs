@@ -165,6 +165,9 @@ pub struct Info {
     pub timeouts: u32,
     /// How often the connection began to repair a loss while data flowed.
     pub recoveries: u32,
+    /// How often a reduction of the congestion window was taken back, as what had counted
+    /// as lost turned out to have arrived.
+    pub spurious_recoveries: u32,
     /// How often the peer reported data that arrived twice.
     pub duplicates_reported: u32,
     /// The farthest that data has arrived behind data sent after it, in bytes.

@@ -224,6 +224,14 @@ pub(crate) struct Tally {
     /// Of all the stretches it reported, the one that was sent last, what the connection
     /// had counted then, and whether it had been sent before.
     pub newest: Option<(Sent, Stamp, bool)>,
+    /// A stretch that had been sent again was acknowledged cumulatively.
+    pub retransmitted_acked: bool,
+    /// A stretch that was never sent again and ends at or before `original_below` was
+    /// reported.
+    pub original_delivered: bool,
+    /// Where the stretches end that count for `original_delivered`: after a timeout, only
+    /// what was sent before it tells whether the timeout was needed.
+    pub original_below: u64,
     /// The highest offset reported as received so far.
     pub fack: u64,
     /// How far below the highest offset reported before a stretch lay that was never sent
@@ -249,6 +257,9 @@ impl Tally {
             sacked_rtt: None,
             rack: None,
             newest: None,
+            retransmitted_acked: false,
+            original_delivered: false,
+            original_below: u64::MAX,
             fack,
             reordering: None,
         }
@@ -270,7 +281,10 @@ impl Tally {
         self.delivered += len;
         let again = record.transmissions > 1;
         let took = self.now.since(record.last_sent);
-        if !again {
+        if again {
+            self.retransmitted_acked |= cumulative;
+        } else {
+            self.original_delivered |= record.end <= self.original_below;
             if cumulative {
                 self.rtt = Some(took);
             } else {
@@ -542,6 +556,19 @@ impl Records {
         }
     }
 
+    /// Takes back that anything counts as lost: what was sent is on its way after all.
+    pub fn unmark_lost(&mut self) {
+        for record in &mut self.list {
+            if record.lost {
+                record.lost = false;
+                if !record.retransmitted {
+                    self.by_time.insert(record.key());
+                }
+            }
+        }
+        self.lost = 0;
+    }
+
     /// The first stretch that counts as lost and of which no copy is on its way: the record
     /// that begins it and those that follow it in the same state, up to 64 KiB, so that what
     /// goes again is cut into packets anew.
@@ -675,7 +702,7 @@ mod tests {
         // An acknowledgment in the middle of a record cuts it.
         let mut acked = tally(ms(50));
         records.acknowledge(1501, &mut acked);
-        assert_eq!((acked.acked, acked.delivered, acked.rtt), (1500, 1500, Some(Duration::from_millis(40))));
+        assert_eq!((acked.acked, acked.delivered, acked.rtt, acked.retransmitted_acked), (1500, 1500, Some(Duration::from_millis(40)), false));
         assert_eq!(acked.rack, Some(((ms(10), 2, 1501), Duration::from_millis(40))));
         assert_eq!(records.first().map(|record| (record.start, record.end)), Some((1501, 2001)));
         let mut nothing = tally(ms(60));
@@ -690,7 +717,7 @@ mod tests {
         // What was sent twice measures no round trip.
         let mut acked = tally(ms(350));
         records.acknowledge(1801, &mut acked);
-        assert_eq!((acked.acked, acked.rtt), (300, None));
+        assert_eq!((acked.acked, acked.rtt, acked.retransmitted_acked, acked.original_delivered), (300, None, true, false));
         assert_eq!((records.lost, records.retransmitted), (1200, 0));
         records.resent(1801, 3001, ms(400), Stamp::default());
         assert_eq!((records.retransmitted, records.next_lost()), (1200, None));
@@ -705,17 +732,13 @@ mod tests {
 
     #[test]
     fn reports_in_sack_blocks_mark_what_arrived() {
-        // Five packets; the third and half of the fourth are reported.
-        let reported = || {
-            let mut records = Records::default();
-            for index in 0..5u64 {
-                records.sent(1 + index * 1000, 1001 + index * 1000, ms(index), Stamp { delivered: index, ..Stamp::default() });
-            }
-            let mut report = tally(ms(100));
-            records.sack(2001, 3501, true, &mut report);
-            (records, report)
-        };
-        let (mut records, report) = reported();
+        let mut records = Records::default();
+        for index in 0..5u64 {
+            records.sent(1 + index * 1000, 1001 + index * 1000, ms(index), Stamp { delivered: index, ..Stamp::default() });
+        }
+        // The third packet and half of the fourth are reported.
+        let mut report = tally(ms(100));
+        records.sack(2001, 3501, true, &mut report);
         assert_eq!((report.sacked, report.delivered, report.acked, records.sacked, records.len()), (1500, 1500, 0, 1500, 6));
         assert_eq!((report.fack, report.rack), (3501, Some(((ms(3), 4, 3501), Duration::from_millis(97)))));
         assert_eq!(report.newest.map(|(sent, stamp, again)| (sent, stamp.delivered, again)), Some(((ms(3), 4, 3501), 3, false)));
@@ -726,10 +749,10 @@ mod tests {
         assert_eq!((dropped.len(), records.lost, left), (2, 2000, None));
         assert_eq!(records.next_lost(), Some((1, 2001)), "the two that follow one another, as one stretch");
         // With a longer wait the second one has a millisecond left; the fifth was sent later.
-        let (mut waited, _) = reported();
+        records.unmark_lost();
         dropped.clear();
-        let left = waited.detect((ms(3), 4, 3501), Duration::from_millis(100), ms(100), &mut dropped);
-        assert_eq!((dropped.len(), waited.lost, left), (1, 1000, Some(Duration::from_millis(1))));
+        let left = records.detect((ms(3), 4, 3501), Duration::from_millis(100), ms(100), &mut dropped);
+        assert_eq!((dropped.len(), records.lost, left), (1, 1000, Some(Duration::from_millis(1))));
         // The same report again changes nothing; the cumulative acknowledgment of it counts
         // only what no block had reported.
         let mut again = tally(ms(110));
@@ -739,6 +762,7 @@ mod tests {
         records.resent(1, 1001, ms(111), Stamp::default());
         records.acknowledge(3501, &mut acked);
         assert_eq!((acked.acked, acked.delivered, records.sacked, records.lost, records.retransmitted), (3500, 2000, 0, 0, 0));
+        assert_eq!((acked.retransmitted_acked, acked.original_delivered), (true, true));
     }
 
     #[test]
@@ -817,32 +841,29 @@ mod tests {
 
     #[test]
     fn a_timeout_spares_what_was_sent_lately_and_forgets_reports_of_a_peer_that_reneged() {
-        let sent = || {
-            let mut records = Records::default();
-            records.sent(1, 1001, ms(0), Stamp::default());
-            records.sent(1001, 2001, ms(0), Stamp::default());
-            records.sent(2001, 3001, ms(900), Stamp::default());
-            records
-        };
-        let mut records = sent();
+        let mut records = Records::default();
+        records.sent(1, 1001, ms(0), Stamp::default());
+        records.sent(1001, 2001, ms(0), Stamp::default());
+        records.sent(2001, 3001, ms(900), Stamp::default());
         let mut dropped = Vec::new();
         records.lose_on_timeout(Some(Duration::from_millis(200)), ms(1000), &mut dropped);
         assert_eq!((records.lost, dropped.len()), (2000, 2));
+        records.unmark_lost();
+        assert_eq!(records.lost, 0);
         // The first stretch only: the others are spared whatever their age when the wait is
         // longer than that.
-        let mut records = sent();
         dropped.clear();
         records.lose_on_timeout(Some(Duration::from_secs(5)), ms(1000), &mut dropped);
         assert_eq!((records.lost, records.next_lost()), (1000, Some((1, 1001))));
+        records.unmark_lost();
         // The peer reports the first two and then acts as if it had not.
-        let mut records = sent();
         let mut report = tally(ms(1001));
         records.sack(1, 2001, true, &mut report);
         dropped.clear();
         records.lose_on_timeout(Some(Duration::from_secs(5)), ms(2000), &mut dropped);
         assert_eq!((records.sacked, records.lost, dropped.len()), (0, 3000, 3));
         // The first bytes alone, as duplicate acknowledgments ask for.
-        let mut records = sent();
+        records.unmark_lost();
         dropped.clear();
         records.lose_first(400, &mut dropped);
         assert_eq!((records.lost, records.next_lost(), records.len()), (400, Some((1, 401)), 4));
@@ -943,6 +964,7 @@ mod tests {
                         let sent = ms(at % (index as u64 + 1));
                         records.detect((sent, len % (index as u64 + 1), una + len), Duration::from_millis(len % 7), now, &mut dropped);
                     }
+                    7 => records.unmark_lost(),
                     8 => records.lose_first(len, &mut dropped),
                     9 => {
                         records.bound(at as usize % 8);

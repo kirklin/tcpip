@@ -15,6 +15,9 @@ pub struct Reno {
     /// Bytes acknowledged in congestion avoidance that have not yet added up to a packet's
     /// worth of growth.
     credit: u32,
+    /// The window and threshold from before the last congestion, to put back if it turns out
+    /// not to have been one.
+    before: Option<(u32, u32)>,
     /// The reduction that is under way while a loss is repaired.
     reduction: Option<Prr>,
 }
@@ -22,7 +25,7 @@ pub struct Reno {
 impl Reno {
     /// Reno for packets of `mss` bytes.
     pub fn new(mss: u32) -> Reno {
-        Reno { mss, window: initial_window(mss), threshold: u32::MAX, credit: 0, reduction: None }
+        Reno { mss, window: initial_window(mss), threshold: u32::MAX, credit: 0, before: None, reduction: None }
     }
 }
 
@@ -68,6 +71,7 @@ impl Congestion for Reno {
             self.window = sender.in_flight.saturating_add(self.mss);
             return;
         }
+        self.before = Some((self.window, self.threshold));
         self.threshold = (sender.flight.min(self.window) / 2).max(2 * self.mss);
         self.credit = 0;
         match event {
@@ -81,9 +85,13 @@ impl Congestion for Reno {
         }
     }
 
-    fn on_recovered(&mut self, _now: Instant) {
+    fn on_recovered(&mut self, _now: Instant, undone: bool) {
         if let Some(reduction) = self.reduction.take() {
             self.window = reduction.target();
+        }
+        if undone && let Some((window, threshold)) = self.before.take() {
+            self.window = self.window.max(window);
+            self.threshold = threshold;
         }
     }
 
@@ -135,7 +143,7 @@ mod tests {
         ack(&mut reno, 10_000);
         assert_eq!(reno.window(), 20_000, "slow start doubles the window in a round trip");
         reno.on_congestion(Instant::ZERO, CongestionEvent::Loss, &sender(20_000));
-        reno.on_recovered(Instant::ZERO);
+        reno.on_recovered(Instant::ZERO, false);
         assert_eq!((reno.window(), reno.slow_start_threshold()), (10_000, 10_000));
         for _ in 0..10 {
             ack(&mut reno, 1000);
@@ -171,7 +179,7 @@ mod tests {
         reno.on_sent(Instant::ZERO, 1000, &sender(17_000));
         reno.on_ack(Instant::ZERO, &delivered, &Sender { in_flight: 17_000, ..sender(20_000) });
         assert_eq!(reno.window(), 17_500);
-        reno.on_recovered(Instant::ZERO);
+        reno.on_recovered(Instant::ZERO, false);
         assert_eq!(reno.window(), 10_000, "the repair ends at the threshold");
     }
 
@@ -181,5 +189,23 @@ mod tests {
         let limited = Sender { window_limited: false, ..sender(2000) };
         reno.on_ack(Instant::ZERO, &RateSample { delivered: 5000, acked: 5000, ..RateSample::default() }, &limited);
         assert_eq!(reno.window(), 10_000);
+    }
+
+    #[test]
+    fn a_congestion_that_was_none_is_undone() {
+        let mut reno = Reno::new(1000);
+        ack(&mut reno, 30_000);
+        reno.on_congestion(Instant::ZERO, CongestionEvent::Timeout { repeated: false }, &Sender { in_flight: 0, ..sender(40_000) });
+        assert_eq!(reno.window(), 1000);
+        reno.on_recovered(Instant::ZERO, true);
+        assert_eq!((reno.window(), reno.slow_start_threshold()), (40_000, u32::MAX));
+        // Found out after the repair has ended.
+        reno.on_congestion(Instant::ZERO, CongestionEvent::Loss, &sender(40_000));
+        reno.on_recovered(Instant::ZERO, false);
+        assert_eq!((reno.window(), reno.slow_start_threshold()), (20_000, 20_000));
+        reno.on_recovered(Instant::ZERO, true);
+        assert_eq!((reno.window(), reno.slow_start_threshold()), (40_000, u32::MAX));
+        reno.on_idle(Instant::ZERO, Duration::from_secs(700));
+        assert_eq!((reno.window(), reno.slow_start_threshold()), (10_000, u32::MAX));
     }
 }

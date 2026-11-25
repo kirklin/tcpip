@@ -316,6 +316,12 @@ fn transmit(context: &mut Context<'_>, conn: &mut Tcb, path: &Path, mut load: Lo
             conn.snd.records.resent(load.start, end, now, stamp);
             conn.counted.bytes_retransmitted += load.len;
             context.inner.stats.tcp.segments_sent_again.fetch_add(1, Ordering::Relaxed);
+            let timestamp = conn.timestamp(now);
+            let loss = &mut conn.snd.loss;
+            if loss.undo.is_some() {
+                loss.undo_retrans = Some(loss.undo_retrans.unwrap_or(0) + seq_len);
+            }
+            loss.retrans_stamp.get_or_insert(timestamp);
         } else {
             conn.snd.records.sent(load.start, end, now, stamp);
             conn.snd.nxt = end;
@@ -454,13 +460,29 @@ pub(crate) fn run(context: &mut Context<'_>, conn: &mut Tcb) {
         let mss = u64::from(conn.snd.mss);
         let mut sent = false;
         let mut limited = false;
+        if std::mem::take(&mut conn.snd.loss.frto_new) {
+            // The first acknowledgment after a timeout moved on: up to two packets of new
+            // data go out, and what the peer makes of them tells whether the timeout was
+            // needed (RFC 5682, section 3.1, step 2.b).
+            for _ in 0..2 {
+                let (Some(load), _) = next_new(conn, Urgency { eager: true, beyond_window: false }) else { break };
+                transmit(context, conn, &path, load);
+            }
+            if conn.snd.nxt > conn.snd.loss.high {
+                conn.snd.loss.hold_lost = true;
+                sent = true;
+            } else {
+                // Nothing new to send: the repair goes on as after any timeout.
+                conn.snd.loss.frto = false;
+            }
+        }
         if std::mem::take(&mut conn.snd.loss.probe_due) && conn.is_synchronized() {
             send_probe(context, conn, &path);
         }
         loop {
             let in_flight = conn.in_flight();
             let window = u64::from(conn.snd.cc.window());
-            let lost = conn.snd.records.next_lost();
+            let lost = if conn.snd.loss.hold_lost { None } else { conn.snd.records.next_lost() };
             let load = if let Some((start, end)) = lost {
                 if in_flight >= window {
                     limited = true;
