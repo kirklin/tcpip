@@ -7,13 +7,14 @@ use std::sync::atomic::Ordering;
 use smallvec::SmallVec;
 use xtun_wire::checksum::Sum;
 
-use super::conn::{LINGER, Tcb, flow_label, initial_sequence, timestamp_offset};
+use super::conn::{DECISION, LINGER, Tcb, flow_label, initial_sequence, timestamp_offset};
 use super::input::{self, Segment, negotiate};
 use super::recv::Chunks;
 use super::seq::before;
 use super::shard::{ConnId, Shard, Timer};
-use super::{State, Tuple, output};
+use super::{Handshake, State, Tuple, output};
 use crate::buffer::{Chunk, Packer, Pool};
+use crate::error::Error;
 use crate::ip::{self, Context, Local, Origin, Packet};
 use crate::stats::DropReason;
 use crate::wire::tcp::{self, Flags, Options};
@@ -340,7 +341,11 @@ fn open(context: &mut Context<'_>, shard: &mut Shard, index: usize, segment: Seg
     let keys = &context.inner.keys;
     let tuple = segment.tuple;
     let iss = initial_sequence(keys, &tuple, context.now);
-    let mut conn = Box::new(Tcb::new(tuple, State::SynReceived, listener.options.connection.clone(), iss, path.mtu(), context.now));
+    // A listener that answers at once does; one that asks the application first hands the
+    // connection over as it is, and nothing is sent until the application has decided.
+    let asks = listener.options.handshake == Handshake::OnAccept;
+    let state = if asks { State::Pending } else { State::SynReceived };
+    let mut conn = Box::new(Tcb::new(tuple, state, listener.options.connection.clone(), iss, path.mtu(), context.now));
     conn.ts_offset = timestamp_offset(keys, &tuple);
     conn.flow_label = flow_label(keys, &tuple);
     conn.port = segment.port;
@@ -351,8 +356,20 @@ fn open(context: &mut Context<'_>, shard: &mut Shard, index: usize, segment: Seg
     // The window of a SYN is not scaled.
     conn.snd.wnd = u64::from(segment.window);
     conn.snd.max_wnd = conn.snd.wnd;
-    conn.listener = Some(listener);
-    Some(shard.insert(index as u32, conn))
+    if !asks {
+        conn.listener = Some(listener);
+        return Some(shard.insert(index as u32, conn));
+    }
+    conn.timers.close = Some(context.now + DECISION);
+    let id = shard.insert(index as u32, conn);
+    if !listener.ready(index as u32, id, &mut context.wakers)
+        && let Some(mut conn) = shard.take(id)
+    {
+        // The listener closed in this very moment: nobody will take the connection.
+        conn.fail(context, Error::Closed);
+        shard.put(conn);
+    }
+    Some(id)
 }
 
 /// Does what has come due in every shard by the moment of this call.

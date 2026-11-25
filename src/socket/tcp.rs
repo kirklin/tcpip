@@ -15,9 +15,10 @@ use crate::ip::{self, Context};
 use crate::stack::{Inner, Stack};
 use crate::tcp::conn::{Tcb, flow_label, initial_sequence, timestamp_offset};
 use crate::tcp::listen::{ListenOptions, Listener, Local};
+use crate::tcp::output::Marks;
 use crate::tcp::shard::ConnId;
 use crate::tcp::{Info, Keepalive, State, TcpOptions, Tuple, output};
-use crate::wire::tcp::Options;
+use crate::wire::tcp::{Flags, Options};
 
 /// Stores `waker` in `slot` unless the one that is there wakes the same task.
 fn park(slot: &mut Option<Waker>, waker: &Waker) {
@@ -95,6 +96,13 @@ impl Drop for TcpListener {
     }
 }
 
+/// How a connection on its way in is turned away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reject {
+    /// With a reset: the peer learns at once that nobody takes the connection.
+    Reset,
+}
+
 /// A connection that a peer has opened and the application has not taken yet.
 pub struct Incoming {
     stream: TcpStream,
@@ -146,10 +154,45 @@ impl Incoming {
         self.interface
     }
 
-    /// Takes the connection.
+    /// Takes the connection. A SYN that waits for its answer is answered now; the stream is
+    /// there when the handshake is done.
     pub async fn accept(self) -> Result<TcpStream> {
+        self.stream.with(|_, conn| {
+            let waits = conn.state == State::Pending;
+            if waits {
+                conn.state = State::SynReceived;
+                conn.timers.close = None;
+            }
+            ((), waits)
+        })?;
         poll_fn(|cx| self.stream.poll_established(cx)).await?;
         Ok(self.stream)
+    }
+
+    /// Turns the connection away.
+    pub fn reject(self, how: Reject) {
+        let _ = self.stream.with(|context, conn| {
+            match (conn.state, how) {
+                (State::Closed | State::TimeWait, _) => {}
+                (State::Pending, Reject::Reset) => {
+                    // The answer to a SYN nobody takes (RFC 9293, section 3.10.7.1).
+                    let ack = conn.rcv.irs.wrapping_add(1);
+                    output::bare(context, &conn.tuple, 0, ack, Flags::RST | Flags::ACK, Marks::of(conn));
+                    conn.fail(context, Error::Closed);
+                }
+                _ => abort(context, conn),
+            }
+            ((), true)
+        });
+    }
+
+    /// Forgets the connection without a word to the peer: a SYN that waits for its answer
+    /// gets none, and a peer whose handshake is done finds out when it next sends.
+    pub fn ignore(self) {
+        let _ = self.stream.with(|context, conn| {
+            conn.fail(context, Error::Closed);
+            ((), true)
+        });
     }
 }
 
@@ -209,7 +252,7 @@ impl TcpStream {
         let waker = cx.waker();
         let state = self.with(|_, conn| {
             let state = match conn.state {
-                State::SynSent | State::SynReceived => {
+                State::Pending | State::SynSent | State::SynReceived => {
                     park(&mut conn.write_waker, waker);
                     None
                 }
@@ -447,7 +490,7 @@ fn room(context: &Context<'_>, conn: &mut Tcb, waker: Option<&Waker>) -> Result<
         let left = memory.limit().saturating_sub(memory.used());
         let reserved = (2 * u64::from(conn.snd.mss)).saturating_sub(conn.snd.queue.charged());
         conn.send_room().min(left.max(reserved))
-    } else if matches!(conn.state, State::SynSent | State::SynReceived) {
+    } else if matches!(conn.state, State::Pending | State::SynSent | State::SynReceived) {
         0
     } else {
         return Err(Error::Closed);
@@ -496,7 +539,7 @@ fn work_on<R>(inner: &Inner, shard: u32, id: ConnId, work: impl FnOnce(&mut Cont
 fn abort(context: &mut Context<'_>, conn: &mut Tcb) {
     match conn.state {
         State::Closed | State::TimeWait => {}
-        State::SynSent => conn.fail(context, Error::Closed),
+        State::SynSent | State::Pending => conn.fail(context, Error::Closed),
         _ => {
             output::reset(context, conn);
             conn.fail(context, Error::Closed);
@@ -519,7 +562,7 @@ impl Drop for TcpStream {
             match conn.state {
                 State::Closed | State::TimeWait => {}
                 // A handshake nobody waits for any more is not worth finishing.
-                State::SynSent | State::SynReceived => abort(context, conn),
+                State::Pending | State::SynSent | State::SynReceived => abort(context, conn),
                 // Data that arrived and was never read: the peer is told that it went nowhere.
                 _ if conn.rcv.queued > 0 => abort(context, conn),
                 _ => {

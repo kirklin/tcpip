@@ -77,6 +77,12 @@ pub(crate) fn segment(context: &mut Context<'_>, conn: &mut Tcb, seg: Segment) {
     conn.unanswered = 0;
     match conn.state {
         State::Closed | State::TimeWait => {}
+        // The application has not decided yet: a SYN that is sent again changes nothing.
+        State::Pending => {
+            if seg.flags.contains(Flags::RST) && seg.seq == conn.rcv.irs.wrapping_add(1) {
+                conn.fail(context, Error::ConnectionReset);
+            }
+        }
         State::SynSent => syn_sent(context, conn, seg),
         _ => synchronized(context, conn, seg),
     }

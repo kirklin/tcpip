@@ -520,7 +520,7 @@ fn paced(conn: &mut Tcb, now: Instant) -> Option<u64> {
 /// Sends what the connection has to send now: data that is lost again, new data, a probe, or
 /// at least the acknowledgment it owes.
 pub(crate) fn run(context: &mut Context<'_>, conn: &mut Tcb) {
-    if matches!(conn.state, State::Closed | State::TimeWait) && !conn.ack.needed {
+    if matches!(conn.state, State::Closed | State::TimeWait | State::Pending) && !conn.ack.needed {
         return;
     }
     let Some(path) = find_path(context, conn) else {
@@ -529,7 +529,7 @@ pub(crate) fn run(context: &mut Context<'_>, conn: &mut Tcb) {
         arm(conn, context.now);
         return;
     };
-    if !matches!(conn.state, State::Closed | State::TimeWait) {
+    if !matches!(conn.state, State::Closed | State::TimeWait | State::Pending) {
         let now = context.now;
         let mss = u64::from(conn.snd.mss);
         let most = segment_limit(conn, &path);
@@ -787,6 +787,8 @@ pub(crate) fn expired(context: &mut Context<'_>, conn: &mut Tcb) {
             // The peer never sent its FIN.
             State::FinWait2 => conn.state = State::Closed,
             State::Closed | State::TimeWait => {}
+            // The application has not decided about the SYN in time: it goes unanswered.
+            State::Pending => conn.fail(context, Error::TimedOut),
             // The time a closed connection had to send what was left is over.
             _ => {
                 reset(context, conn);

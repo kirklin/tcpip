@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 pub use congestion::{Algorithm, Congestion, CongestionEvent, Lost, RateSample, Sender};
-pub use listen::{ListenOptions, Local};
+pub use listen::{Handshake, ListenOptions, Local};
 
 /// The two ends of a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -34,6 +34,8 @@ pub(crate) struct Tuple {
 /// The state of a connection (RFC 9293, section 3.3.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
+    /// A SYN has arrived and the application has not decided what to answer.
+    Pending,
     /// A SYN was sent and nothing has come back.
     SynSent,
     /// A SYN has arrived and was answered; the answer is not acknowledged.

@@ -26,8 +26,8 @@ pub use error::{Error, Result};
 pub use port::{Data, Port, Received, Transmit};
 #[cfg(feature = "tokio")]
 pub use socket::io::{ReadHalf, WriteHalf};
-pub use socket::tcp::{Connect, Incoming, TcpListener, TcpStream};
+pub use socket::tcp::{Connect, Incoming, Reject, TcpListener, TcpStream};
 pub use stack::{Builder, Clock, Connection, Interface, InterfaceBuilder, Offload, Route, Stack};
 pub use stats::{DropReason, IcmpCounts, IpCounts, Stats, TcpCounts, Traffic};
-pub use tcp::{ListenOptions, Local, TcpOptions};
+pub use tcp::{Handshake, ListenOptions, Local, TcpOptions};
 pub use time::Instant;

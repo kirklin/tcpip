@@ -37,6 +37,8 @@ pub(crate) const QUICK_ACKS: u32 = 16;
 /// How long a connection lingers after both directions are closed, and how long a closed
 /// connection waits for the peer's FIN.
 pub(crate) const LINGER: Duration = Duration::from_secs(60);
+/// How long the application has to decide about a connection whose SYN waits for its answer.
+pub(crate) const DECISION: Duration = Duration::from_secs(60);
 /// How many timeouts in a row end a connection.
 pub(crate) const MAX_RETRIES: u32 = 15;
 /// How often a SYN is sent again.
@@ -94,8 +96,8 @@ pub(crate) struct Timers {
     pub persist: Option<Instant>,
     /// A peer that has been silent is probed.
     pub keepalive: Option<Instant>,
-    /// The connection is done waiting: for the peer's FIN, for late segments, or for its data
-    /// to be sent after it was closed.
+    /// The connection is done waiting: for the peer's FIN, for late segments, for its data to
+    /// be sent after it was closed, or for the application to decide about it.
     pub close: Option<Instant>,
     /// The pace of the connection lets more data out.
     pub pace: Option<Instant>,
@@ -563,7 +565,7 @@ impl Tcb {
 
     /// Whether the handshake is done.
     pub fn is_synchronized(&self) -> bool {
-        !matches!(self.state, State::SynSent | State::SynReceived | State::Closed)
+        !matches!(self.state, State::Pending | State::SynSent | State::SynReceived | State::Closed)
     }
 
     /// Whether the application may still write.

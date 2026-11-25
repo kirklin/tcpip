@@ -28,9 +28,22 @@ pub enum Local {
     Any,
 }
 
+/// When a listener answers a SYN.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Handshake {
+    /// At once. The application gets the connection when the handshake is done.
+    #[default]
+    Immediate,
+    /// When the application says so. The application gets the connection when its SYN has
+    /// arrived, and nothing is answered until it has decided.
+    OnAccept,
+}
+
 /// How a listener is set up.
 #[derive(Clone, Debug)]
 pub struct ListenOptions {
+    /// When SYNs are answered.
+    pub handshake: Handshake,
     /// How many connections may wait for their handshake or for the application at a time.
     pub backlog: usize,
     /// The options of the connections that come in.
@@ -39,7 +52,7 @@ pub struct ListenOptions {
 
 impl Default for ListenOptions {
     fn default() -> ListenOptions {
-        ListenOptions { backlog: 4096, connection: TcpOptions::default() }
+        ListenOptions { handshake: Handshake::Immediate, backlog: 4096, connection: TcpOptions::default() }
     }
 }
 
