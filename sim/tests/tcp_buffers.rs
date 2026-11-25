@@ -139,7 +139,7 @@ fn a_scaled_window_closes_on_a_buffer_that_nobody_reads_from() {
 #[test]
 fn the_send_buffer_holds_two_congestion_windows() {
     let mut script = Script::new();
-    let options = TcpOptions { congestion: Algorithm::Reno, ..TcpOptions::default() };
+    let options = TcpOptions { congestion: Algorithm::Reno, pacing: false, ..TcpOptions::default() };
     let (mut peer, stream) = open(&mut script, 80, 40_000, options);
     assert_eq!(stream.info().send_buffer, 29_200, "two initial windows");
     let mut data = Bytes::from(vec![3u8; 4 << 20]);

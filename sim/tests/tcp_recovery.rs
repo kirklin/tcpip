@@ -1,6 +1,7 @@
 //! Loss recovery as the sender of data: RACK-TLP (RFC 8985), duplicate acknowledgments
 //! without SACK (RFC 6582, RFC 3042), proportional rate reduction (RFC 9937), F-RTO (RFC
-//! 5682), reductions that are taken back (RFC 2883, RFC 3522), and the congestion controls.
+//! 5682), reductions that are taken back (RFC 2883, RFC 3522), the congestion controls, and
+//! pacing.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,9 +20,9 @@ fn ms(millis: u64) -> Duration {
     Duration::from_millis(millis)
 }
 
-/// Reno: its window is easy to tell.
+/// Reno without pacing: its window is easy to tell.
 fn reno() -> TcpOptions {
-    TcpOptions { congestion: Algorithm::Reno, ..TcpOptions::default() }
+    TcpOptions { congestion: Algorithm::Reno, pacing: false, ..TcpOptions::default() }
 }
 
 /// A connection the peer has opened, with a round trip of 100 ms, segments of 1000 bytes,
@@ -582,6 +583,10 @@ impl Congestion for Fixed {
         u32::MAX
     }
 
+    fn pacing_rate(&self) -> Option<u64> {
+        None
+    }
+
     fn name(&self) -> &'static str {
         "fixed"
     }
@@ -591,7 +596,7 @@ impl Congestion for Fixed {
 fn may_18_the_congestion_control_can_be_chosen() {
     assert_eq!(Flow::new(true, false, TcpOptions::default()).stream.info().congestion, "cubic");
     for (algorithm, name) in [(Algorithm::Reno, "reno"), (Algorithm::Cubic, "cubic")] {
-        let mut flow = Flow::new(true, false, TcpOptions { congestion: algorithm, ..TcpOptions::default() });
+        let mut flow = Flow::new(true, false, TcpOptions { congestion: algorithm, pacing: false, ..TcpOptions::default() });
         assert_eq!(flow.stream.info().congestion, name);
         // Each of them starts with the same window and lets data flow.
         flow.write(12);
@@ -602,7 +607,7 @@ fn may_18_the_congestion_control_can_be_chosen() {
     }
     // One of the application's own.
     let fixed = Algorithm::Other(Arc::new(|mss| Box::new(Fixed(3 * mss))));
-    let mut flow = Flow::new(true, false, TcpOptions { congestion: fixed, ..TcpOptions::default() });
+    let mut flow = Flow::new(true, false, TcpOptions { congestion: fixed, pacing: false, ..TcpOptions::default() });
     assert_eq!(flow.stream.info().congestion, "fixed");
     flow.write(8);
     assert_eq!(flow.sent_numbers(), [0, 1, 2]);
@@ -614,7 +619,7 @@ fn may_18_the_congestion_control_can_be_chosen() {
 
 #[test]
 fn cubic_takes_three_tenths_off_its_window_and_a_timeout_sets_it_back_to_one_segment() {
-    let mut flow = Flow::new(true, false, TcpOptions::default());
+    let mut flow = Flow::new(true, false, TcpOptions { pacing: false, ..TcpOptions::default() });
     flow.write(10);
     flow.sent();
     flow.at(100);
@@ -642,4 +647,34 @@ fn cubic_takes_three_tenths_off_its_window_and_a_timeout_sets_it_back_to_one_seg
     // same data leave the threshold where it is.
     assert!(info.timeouts >= 1 && (4900..5040).contains(&info.slow_start_threshold), "{info:?}");
     assert!(info.bytes_retransmitted >= 2000 && info.congestion_window <= 2000, "{info:?}");
+}
+
+// Pacing.
+
+#[test]
+fn a_paced_connection_spreads_what_it_sends_over_the_round_trip() {
+    let mut flow = Flow::new(true, false, TcpOptions { congestion: Algorithm::Reno, ..TcpOptions::default() });
+    flow.write(16);
+    assert_eq!(flow.sent_numbers(), (0..10).collect::<Vec<_>>(), "a connection with nothing on its way sends its first window at once");
+    assert_eq!(flow.stream.info().pacing_rate, Some(200_000), "twice the window in a round trip");
+    flow.at(100);
+    // Four segments acknowledged in slow start make room for eight; the pace lets two out
+    // at a time, a millisecond's worth of the rate being less than two segments.
+    flow.ack(4, &[]);
+    assert_eq!(flow.sent_numbers(), [10, 11]);
+    assert_eq!(flow.stream.info().pacing_rate, Some(280_000));
+    // Two segments take a little more than seven milliseconds at this rate. The first two
+    // went out after a pause, which is made up for by half of that time.
+    assert_eq!(flow.sent_until(103), []);
+    assert_eq!(flow.sent_until(104), [(104, 12), (104, 13)]);
+    assert_eq!(flow.sent_until(110), []);
+    assert_eq!(flow.sent_until(111), [(111, 14), (111, 15)]);
+    // Without pacing everything the window allows goes at once.
+    let mut flow = Flow::new(true, false, reno());
+    flow.write(16);
+    flow.sent();
+    flow.at(100);
+    flow.ack(4, &[]);
+    assert_eq!(flow.sent_numbers(), (10..16).collect::<Vec<_>>());
+    assert_eq!(flow.stream.info().pacing_rate, None);
 }

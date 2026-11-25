@@ -1,5 +1,6 @@
 //! How fast the peer receives what a connection sends (draft-cheng-iccrg-delivery-rate-
-//! estimation), and how much a round trip acknowledges (RFC 7661).
+//! estimation), how much a round trip acknowledges (RFC 7661), and the pace at which a
+//! connection sends.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -133,6 +134,52 @@ impl PipeAck {
     }
 }
 
+/// When a connection that paces what it sends may send next.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pace {
+    /// The moment before which nothing more goes out once a burst is used up.
+    next: Instant,
+    /// How many bytes may still go out at once.
+    burst: u64,
+}
+
+impl Pace {
+    pub fn new(now: Instant) -> Pace {
+        Pace { next: now, burst: 0 }
+    }
+
+    /// How many bytes may go out at `now`, at `rate` bytes a second: what is left of a burst,
+    /// which is a millisecond's worth of the rate and at least `least` bytes. With nothing
+    /// left and the next burst not due, the moment to try again.
+    pub fn ready(&mut self, now: Instant, rate: u64, least: u64) -> Result<u64, Instant> {
+        if self.burst > 0 {
+            return Ok(self.burst);
+        }
+        if now < self.next {
+            return Err(self.next);
+        }
+        let burst = (rate / 1000).max(least);
+        // A timer that came late is made up for, by at most half of the time a burst takes:
+        // the bursts keep the rate without piling up.
+        let lasts = duration_of(burst, rate);
+        self.next = self.next.max(now.before(lasts / 2));
+        self.burst = burst;
+        Ok(burst)
+    }
+
+    /// Notes that `len` bytes went out at `rate` bytes a second.
+    pub fn sent(&mut self, len: u64, rate: u64) {
+        self.burst = self.burst.saturating_sub(len);
+        self.next += duration_of(len, rate);
+    }
+}
+
+/// How long `len` bytes take at `rate` bytes a second.
+fn duration_of(len: u64, rate: u64) -> Duration {
+    let nanos = u128::from(len) * 1_000_000_000 / u128::from(rate.max(1));
+    Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,5 +278,33 @@ mod tests {
         assert_eq!(pipe.get(), 4000, "after a second the largest count is forgotten");
         pipe.on_ack(ms(2300), 500, 15_501, 15_501, rtt);
         assert_eq!(pipe.get(), 500);
+    }
+
+    #[test]
+    fn a_paced_connection_sends_a_millisecond_of_its_rate_at_a_time() {
+        // A megabyte a second: bursts of 2000 bytes at least, each worth two milliseconds.
+        let mut pace = Pace::new(ms(0));
+        let rate = 1_000_000;
+        assert_eq!(pace.ready(ms(0), rate, 2000), Ok(2000));
+        pace.sent(1000, rate);
+        assert_eq!(pace.ready(ms(0), rate, 2000), Ok(1000), "the burst is not used up");
+        pace.sent(1000, rate);
+        assert_eq!(pace.ready(ms(0), rate, 2000), Err(ms(2)));
+        assert_eq!(pace.ready(ms(1), rate, 2000), Err(ms(2)));
+        assert_eq!(pace.ready(ms(2), rate, 2000), Ok(2000));
+        pace.sent(2000, rate);
+        // A timer that comes a millisecond late: the next burst ends on time all the same.
+        assert_eq!(pace.ready(ms(5), rate, 2000), Ok(2000));
+        pace.sent(2000, rate);
+        assert_eq!(pace.ready(ms(5), rate, 2000), Err(ms(6)));
+        // After a long pause one burst goes, and the one after waits half a burst at least.
+        assert_eq!(pace.ready(ms(500), rate, 2000), Ok(2000));
+        pace.sent(2000, rate);
+        assert_eq!(pace.ready(ms(500), rate, 2000), Err(ms(501)));
+        // A fast connection sends more at once.
+        let mut pace = Pace::new(ms(0));
+        assert_eq!(pace.ready(ms(0), 100_000_000, 2000), Ok(100_000));
+        pace.sent(100_000, 100_000_000);
+        assert_eq!(pace.ready(ms(0), 100_000_000, 2000), Err(ms(1)));
     }
 }

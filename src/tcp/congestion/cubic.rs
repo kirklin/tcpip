@@ -29,7 +29,7 @@ const N_RTT_SAMPLE: u32 = 8;
 const CSS_GROWTH_DIVISOR: u32 = 4;
 /// How many round trips the conservative slow start lasts.
 const CSS_ROUNDS: u32 = 5;
-/// How many packets one acknowledgment adds at most (L).
+/// How many packets one acknowledgment adds at most when the connection sends in bursts (L).
 const BURST_LIMIT: u32 = 8;
 
 /// What the first slow start watches to end before it has overrun the path (RFC 9406).
@@ -134,7 +134,8 @@ impl Cubic {
     /// rounds, in which a round trip that is short again takes slow start up again.
     fn start_slowly(&mut self, mut start: HyStart, sample: &RateSample, sender: &Sender) {
         if sender.window_limited && sample.acked > 0 {
-            let growth = sample.delivered.min(BURST_LIMIT.saturating_mul(self.mss));
+            let limit = if sender.paced { u32::MAX } else { BURST_LIMIT.saturating_mul(self.mss) };
+            let growth = sample.delivered.min(limit);
             match &mut start.conservative {
                 None => self.window = self.window.saturating_add(growth),
                 Some(conservative) => {
@@ -349,6 +350,10 @@ impl Congestion for Cubic {
         self.threshold
     }
 
+    fn pacing_rate(&self) -> Option<u64> {
+        None
+    }
+
     fn name(&self) -> &'static str {
         "cubic"
     }
@@ -372,6 +377,7 @@ mod tests {
             lost: 0,
             window_limited: true,
             app_limited: false,
+            paced: true,
         }
     }
 
@@ -383,11 +389,8 @@ mod tests {
     /// A window of `window` bytes that has left slow start without a loss.
     fn grown(window: u32) -> Cubic {
         let mut cubic = Cubic::new(MSS);
-        // Eight packets at a time: the most one acknowledgment adds.
-        while cubic.window() < window {
-            let more = (window - cubic.window()).min(BURST_LIMIT * MSS);
-            ack(&mut cubic, Instant::ZERO, more, None);
-        }
+        let more = window - cubic.window();
+        ack(&mut cubic, Instant::ZERO, more, None);
         assert_eq!((cubic.window(), cubic.slow_start_threshold()), (window, u32::MAX));
         cubic
     }
@@ -683,11 +686,12 @@ mod tests {
     struct Start {
         cubic: Cubic,
         delivered: u64,
+        paced: bool,
     }
 
     impl Start {
-        fn new() -> Start {
-            Start { cubic: Cubic::new(MSS), delivered: 0 }
+        fn new(paced: bool) -> Start {
+            Start { cubic: Cubic::new(MSS), delivered: 0, paced }
         }
 
         /// A flight of `packets` packets, sent at once, is acknowledged packet by packet,
@@ -709,7 +713,7 @@ mod tests {
                 rtt: Some(Duration::from_millis(rtt)),
                 ..RateSample::default()
             };
-            let sender = Sender { delivered: self.delivered, ..sender(self.cubic.window()) };
+            let sender = Sender { delivered: self.delivered, paced: self.paced, ..sender(self.cubic.window()) };
             self.cubic.on_ack(Instant::ZERO, &sample, &sender);
         }
 
@@ -720,7 +724,7 @@ mod tests {
 
     /// A slow start that three round trips of 50 ms have taken to 80 packets.
     fn started() -> Start {
-        let mut start = Start::new();
+        let mut start = Start::new(true);
         for packets in [10, 20, 40] {
             start.round(packets, 50);
         }
@@ -757,7 +761,7 @@ mod tests {
     #[test]
     fn the_longer_round_trip_is_at_least_four_and_at_most_sixteen_milliseconds_longer() {
         let rounds = |before: u64, after: u64| {
-            let mut start = Start::new();
+            let mut start = Start::new(true);
             start.round(10, before);
             start.round(20, before);
             start.round(20, after);
@@ -809,11 +813,14 @@ mod tests {
     }
 
     #[test]
-    fn an_acknowledgment_adds_at_most_eight_packets_to_the_first_slow_start() {
+    fn an_acknowledgment_adds_at_most_eight_packets_to_a_window_that_is_sent_in_bursts() {
         let acked = RateSample { delivered: 20_000, acked: 20_000, ..RateSample::default() };
         let mut cubic = Cubic::new(MSS);
-        cubic.on_ack(Instant::ZERO, &acked, &sender(10_000));
+        cubic.on_ack(Instant::ZERO, &acked, &Sender { paced: false, ..sender(10_000) });
         assert_eq!(cubic.window(), 18_000);
+        let mut cubic = Cubic::new(MSS);
+        cubic.on_ack(Instant::ZERO, &acked, &Sender { paced: true, ..sender(10_000) });
+        assert_eq!(cubic.window(), 30_000);
     }
 
     #[test]
@@ -826,6 +833,7 @@ mod tests {
         assert!(start.cubic.start.is_none());
         // Round trips of 50 ms, then of 90 ms: the window doubles all the same, in bursts
         // of any size, up to the threshold.
+        start.paced = false;
         start.round(1, 50);
         start.round(2, 50);
         start.round(4, 50);
@@ -833,7 +841,7 @@ mod tests {
         start.round(16, 90);
         assert_eq!(start.cubic.window(), 32_000);
         let sample = RateSample { delivered: 20_000, acked: 20_000, ..RateSample::default() };
-        start.cubic.on_ack(Instant::ZERO, &sample, &sender(32_000));
+        start.cubic.on_ack(Instant::ZERO, &sample, &Sender { paced: false, ..sender(32_000) });
         assert_eq!(start.cubic.window(), 52_000);
     }
 }

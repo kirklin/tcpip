@@ -8,6 +8,7 @@ use bytes::Bytes;
 use smallvec::SmallVec;
 use xtun_wire::Checksum;
 
+use super::congestion::initial_window;
 use super::conn::{MAX_PROBE_INTERVAL, MAX_RETRIES, Probe, REROUTE_RETRIES, SYN_ACK_RETRIES, SYN_RETRIES, Tcb, mss_for};
 use super::input::Segment;
 use super::recovery::{self, Wait};
@@ -333,6 +334,11 @@ fn transmit(context: &mut Context<'_>, conn: &mut Tcb, path: &Path, mut load: Lo
             }
         }
         conn.snd.last_sent = Some(now);
+        if load.len > 0
+            && let Some(rate) = conn.pacing_rate()
+        {
+            conn.snd.pace.sent(load.len, rate);
+        }
     }
     if acks {
         acknowledged(conn);
@@ -444,6 +450,22 @@ fn send_probe(context: &mut Context<'_>, conn: &mut Tcb, path: &Path) {
     loss.rtt_since_probe = false;
 }
 
+/// How many bytes the pace of the connection lets out now. If none, its timer is set for the
+/// moment that it lets some out.
+fn paced(conn: &mut Tcb, now: Instant) -> Option<u64> {
+    let Some(rate) = conn.pacing_rate() else { return Some(u64::MAX) };
+    let mss = u64::from(conn.snd.mss);
+    // A connection that has nothing on its way may send its first window at once.
+    let least = if conn.in_flight() == 0 { u64::from(initial_window(conn.snd.mss)) } else { 2 * mss };
+    match conn.snd.pace.ready(now, rate, least) {
+        Ok(burst) => Some(burst),
+        Err(at) => {
+            conn.timers.pace = Some(at);
+            None
+        }
+    }
+}
+
 /// Sends what the connection has to send now: data that is lost again, new data, a probe, or
 /// at least the acknowledgment it owes.
 pub(crate) fn run(context: &mut Context<'_>, conn: &mut Tcb) {
@@ -457,6 +479,7 @@ pub(crate) fn run(context: &mut Context<'_>, conn: &mut Tcb) {
         return;
     };
     if !matches!(conn.state, State::Closed | State::TimeWait) {
+        let now = context.now;
         let mss = u64::from(conn.snd.mss);
         let mut sent = false;
         let mut limited = false;
@@ -479,6 +502,7 @@ pub(crate) fn run(context: &mut Context<'_>, conn: &mut Tcb) {
         if std::mem::take(&mut conn.snd.loss.probe_due) && conn.is_synchronized() {
             send_probe(context, conn, &path);
         }
+        conn.timers.pace = None;
         loop {
             let in_flight = conn.in_flight();
             let window = u64::from(conn.snd.cc.window());
@@ -512,6 +536,10 @@ pub(crate) fn run(context: &mut Context<'_>, conn: &mut Tcb) {
                 let Some(load) = load else { break };
                 load
             };
+            // Data goes out no faster than the pace of the connection lets it.
+            if load.len > 0 && paced(conn, now).is_none() {
+                break;
+            }
             transmit(context, conn, &path, load);
             sent = true;
         }
@@ -656,6 +684,10 @@ pub(crate) fn expired(context: &mut Context<'_>, conn: &mut Tcb) {
     if due(conn.timers.delayed_ack) {
         conn.timers.delayed_ack = None;
         conn.ack.needed = true;
+    }
+    if due(conn.timers.pace) {
+        // The output that follows sends what the pace lets out now.
+        conn.timers.pace = None;
     }
     if due(conn.timers.retransmit) {
         timeout(context, conn);

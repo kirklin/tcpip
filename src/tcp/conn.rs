@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use super::congestion::{self, Congestion};
 use super::listen::Listener;
-use super::rate::{PipeAck, Rate};
+use super::rate::{Pace, PipeAck, Rate};
 use super::recovery::Recovery;
 use super::recv::Receiver;
 use super::rtt::Rtt;
@@ -96,12 +96,14 @@ pub(crate) struct Timers {
     /// The connection is done waiting: for the peer's FIN, for late segments, or for its data
     /// to be sent after it was closed.
     pub close: Option<Instant>,
+    /// The pace of the connection lets more data out.
+    pub pace: Option<Instant>,
 }
 
 impl Timers {
     /// The earliest of the moments.
     pub fn earliest(&self) -> Option<Instant> {
-        [self.retransmit, self.delayed_ack, self.persist, self.keepalive, self.close].into_iter().flatten().min()
+        [self.retransmit, self.delayed_ack, self.persist, self.keepalive, self.close, self.pace].into_iter().flatten().min()
     }
 }
 
@@ -165,6 +167,8 @@ pub(crate) struct SendHalf {
     pub rate: Rate,
     /// How much a round trip has acknowledged of late.
     pub pipe_ack: PipeAck,
+    /// When more data may go out, on a connection that paces what it sends.
+    pub pace: Pace,
     /// Whether the congestion window held the connection back in the round trip that is
     /// under way.
     pub window_limited: bool,
@@ -342,6 +346,7 @@ impl Tcb {
                 loss: Recovery::new(),
                 rate: Rate::new(now),
                 pipe_ack: PipeAck::default(),
+                pace: Pace::new(now),
                 window_limited: false,
                 max_flight: 0,
                 usage_end: 0,
@@ -485,7 +490,26 @@ impl Tcb {
             lost: self.snd.rate.lost,
             window_limited: self.window_limited(),
             app_limited: self.snd.rate.app_limited != 0,
+            paced: self.options.pacing,
         }
+    }
+
+    /// How fast the connection sends, in bytes a second, if it paces what it sends.
+    pub fn pacing_rate(&self) -> Option<u64> {
+        if self.options.pacing { self.send_rate() } else { None }
+    }
+
+    /// The rate the connection sends at, in bytes a second, once it can tell: what the
+    /// congestion control asks for, or else the window in a round trip, twice over in slow
+    /// start and a fifth more after.
+    pub fn send_rate(&self) -> Option<u64> {
+        if let Some(rate) = self.snd.cc.pacing_rate() {
+            return Some(rate.max(1));
+        }
+        let srtt = self.snd.rtt.smoothed()?.as_nanos().max(1);
+        let window = self.snd.cc.window();
+        let percent: u128 = if window < self.snd.cc.slow_start_threshold() { 200 } else { 120 };
+        Some((u128::from(window) * percent * 10_000_000 / srtt).clamp(1, u128::from(u64::MAX)) as u64)
     }
 
     /// Whether the records of what was sent cover exactly what is outstanding, and no more
@@ -573,6 +597,7 @@ impl Tcb {
             duplicates_reported: self.counted.duplicates_reported,
             reordering: clamp(self.snd.loss.reordering),
             delivery_rate: self.snd.rate.latest,
+            pacing_rate: self.pacing_rate(),
             congestion: self.snd.cc.name(),
             send_queued: clamp(self.snd.queue.len()),
             receive_queued: clamp(self.rcv.queued),

@@ -42,6 +42,8 @@ pub struct Sender {
     pub window_limited: bool,
     /// Whether the application has nothing more to send at the moment.
     pub app_limited: bool,
+    /// Whether the connection spreads what it sends over time.
+    pub paced: bool,
 }
 
 /// What an acknowledgment says about the path.
@@ -138,6 +140,8 @@ pub trait Congestion: Send {
     fn window(&self) -> u32;
     /// The window below which the connection is in slow start.
     fn slow_start_threshold(&self) -> u32;
+    /// How fast to send, in bytes a second, when the algorithm sets the pace itself.
+    fn pacing_rate(&self) -> Option<u64>;
     /// The name of the algorithm.
     fn name(&self) -> &'static str;
 }

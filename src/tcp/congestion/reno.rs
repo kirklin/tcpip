@@ -107,6 +107,10 @@ impl Congestion for Reno {
         self.threshold
     }
 
+    fn pacing_rate(&self) -> Option<u64> {
+        None
+    }
+
     fn name(&self) -> &'static str {
         "reno"
     }
@@ -128,6 +132,7 @@ mod tests {
             lost: 0,
             window_limited: true,
             app_limited: false,
+            paced: false,
         }
     }
 

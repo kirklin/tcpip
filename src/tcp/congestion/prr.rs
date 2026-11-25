@@ -79,6 +79,7 @@ mod tests {
             lost: 0,
             window_limited: true,
             app_limited: false,
+            paced: false,
         }
     }
 

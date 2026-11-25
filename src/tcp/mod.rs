@@ -97,6 +97,9 @@ pub struct TcpOptions {
     pub receive_buffer: (u32, u32),
     /// The congestion control algorithm.
     pub congestion: Algorithm,
+    /// Spreads what is sent over time, at the rate the congestion control asks for or the
+    /// one that follows from its window and the round-trip time.
+    pub pacing: bool,
     /// The largest payload of a segment that is sent, when smaller than what the path allows.
     pub max_segment: Option<u16>,
     /// The type of service byte of the packets of the connection.
@@ -117,6 +120,7 @@ impl Default for TcpOptions {
             send_buffer: (16 << 10, 4 << 20),
             receive_buffer: (128 << 10, 6 << 20),
             congestion: Algorithm::default(),
+            pacing: true,
             max_segment: None,
             tos: 0,
             hop_limit: None,
@@ -174,6 +178,8 @@ pub struct Info {
     pub reordering: u32,
     /// The rate at which the peer received data of late, in bytes a second.
     pub delivery_rate: Option<u64>,
+    /// The rate the connection sends at, in bytes a second, if it paces what it sends.
+    pub pacing_rate: Option<u64>,
     /// The name of the congestion control algorithm.
     pub congestion: &'static str,
     /// How many bytes wait in the send buffer.
