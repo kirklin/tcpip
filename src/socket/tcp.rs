@@ -294,6 +294,37 @@ impl TcpStream {
         })?
     }
 
+    /// How many bytes the send buffer takes now. When it takes none, `waker` is woken once it
+    /// does.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn send_room(&self, waker: Option<&Waker>) -> Result<u64> {
+        self.with(|_, conn| (room(conn, waker), false))?
+    }
+
+    /// Appends pieces of data to what the connection has to send, as many as its send buffer
+    /// takes whole, and returns how many bytes that were.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn push(&self, chunks: Vec<Chunk>) -> Result<usize> {
+        self.with(|context, conn| {
+            let mut room = match room(conn, None) {
+                Ok(room) => room,
+                Err(error) => return (Err(error), false),
+            };
+            let mut taken = 0;
+            for chunk in chunks {
+                // A piece is counted for the memory it keeps, which may be more than it holds.
+                let charge = u64::from(chunk.charge);
+                if charge > room && taken > 0 {
+                    break;
+                }
+                room = room.saturating_sub(charge);
+                taken += chunk.len();
+                conn.snd.queue.push(&context.inner.memory, chunk);
+            }
+            (Ok(taken), taken > 0)
+        })?
+    }
+
     /// Hands the connection as much of `bytes` as its send buffer takes, and takes that much
     /// off the front of `bytes`. Ready once all of it is taken.
     pub fn poll_send(&self, cx: &mut TaskContext<'_>, bytes: &mut Bytes) -> Poll<Result<()>> {

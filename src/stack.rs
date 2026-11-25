@@ -490,6 +490,12 @@ impl Stack {
         self.inner.alarm.watch(waker);
     }
 
+    /// The blocks that payload is copied into.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn pool(&self) -> &Pool {
+        &self.inner.pool
+    }
+
     /// The clock the stack was built with, if it was built with one.
     pub fn clock(&self) -> Option<Clock> {
         self.inner.clock.clone()

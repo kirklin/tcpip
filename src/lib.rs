@@ -5,6 +5,8 @@
 
 pub mod address;
 pub mod buffer;
+#[cfg(feature = "tokio")]
+pub mod drive;
 pub mod error;
 pub mod ip;
 pub mod port;
@@ -18,8 +20,12 @@ pub mod time;
 pub mod wire;
 
 pub use address::Prefix;
+#[cfg(feature = "tokio")]
+pub use drive::drive;
 pub use error::{Error, Result};
 pub use port::{Data, Port, Received, Transmit};
+#[cfg(feature = "tokio")]
+pub use socket::io::{ReadHalf, WriteHalf};
 pub use socket::tcp::{Connect, Incoming, TcpListener, TcpStream};
 pub use stack::{Builder, Clock, Connection, Interface, InterfaceBuilder, Offload, Route, Stack};
 pub use stats::{DropReason, IcmpCounts, IpCounts, Stats, TcpCounts, Traffic};

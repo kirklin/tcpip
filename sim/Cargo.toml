@@ -8,7 +8,7 @@ description = "Simulated links, virtual time and packet scripts for tcpip"
 
 [dependencies]
 bytes = "1.12"
-tcpip = { path = ".." }
+tcpip = { path = "..", default-features = false }
 xtun-wire = "0.1.0"
 
 [lints.rust]
