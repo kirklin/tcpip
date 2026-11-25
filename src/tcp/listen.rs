@@ -9,11 +9,12 @@ use std::task::Waker;
 use hashbrown::HashMap;
 
 use super::shard::ConnId;
-use super::TcpOptions;
+use super::{TcpOptions, cookie};
 use crate::error::{Error, Result};
 use crate::random::Key;
-use crate::sync::atomic::{AtomicUsize, Ordering};
+use crate::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{Mutex, MutexGuard, RwLock};
+use crate::time::Instant;
 
 /// What a listener or a socket is bound to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -71,6 +72,9 @@ pub(crate) struct Listener {
     queue: Mutex<Queue>,
     /// How many connections wait for their handshake.
     pending: AtomicUsize,
+    /// When the listener last answered a SYN with a cookie, in milliseconds and one more;
+    /// zero while it never has.
+    cookie_given: AtomicU64,
 }
 
 impl Listener {
@@ -86,6 +90,27 @@ impl Listener {
         }
         self.pending.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    /// Whether a connection whose handshake a cookie has carried may come in: it needs room
+    /// among those that wait for the application. If so it counts from now on.
+    pub fn admit_ready(&self) -> bool {
+        if self.queue().ready.len() >= self.options.backlog {
+            return false;
+        }
+        self.pending.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Notes that the listener has answered a SYN with a cookie at `now`.
+    pub fn cookie_given(&self, now: Instant) {
+        self.cookie_given.store(now.as_millis() + 1, Ordering::Relaxed);
+    }
+
+    /// Whether the listener has given out a cookie that may still come back at `now`.
+    pub fn takes_cookies(&self, now: Instant) -> bool {
+        let given = self.cookie_given.load(Ordering::Relaxed);
+        given != 0 && now.as_millis().saturating_sub(given - 1) <= cookie::VALID.as_millis() as u64
     }
 
     /// A connection that was admitted is gone before its handshake was done.
@@ -154,7 +179,7 @@ impl Listeners {
 
     /// Adds a listener, unless another one is bound to the same thing.
     pub fn add(&self, local: Local, options: ListenOptions) -> Result<Arc<Listener>> {
-        let listener = Arc::new(Listener { local, options, queue: Mutex::new(Queue::default()), pending: AtomicUsize::new(0) });
+        let listener = Arc::new(Listener { local, options, queue: Mutex::new(Queue::default()), pending: AtomicUsize::new(0), cookie_given: AtomicU64::new(0) });
         let key = match local {
             Local::Any => {
                 let mut any = self.any.write().unwrap_or_else(PoisonError::into_inner);

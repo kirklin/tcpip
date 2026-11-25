@@ -26,6 +26,17 @@ impl Key {
         }
         hasher.finish()
     }
+
+    /// The key that follows from this one and a number, as the key of a period follows from
+    /// the key that all periods share.
+    pub fn derive(&self, number: u64) -> Key {
+        let number = number.to_be_bytes();
+        let (low, high) = (self.hash_parts(&[&[0], &number]), self.hash_parts(&[&[1], &number]));
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&low.to_be_bytes());
+        key[8..].copy_from_slice(&high.to_be_bytes());
+        Key(key)
+    }
 }
 
 /// Hash tables under a key: SipHash-1-3, as the standard library uses it.
@@ -54,6 +65,7 @@ enum Stream {
     PortStep = 5,
     FlowLabel = 6,
     Fragment = 7,
+    Cookie = 8,
 }
 
 /// The keys of a stack.
@@ -73,6 +85,8 @@ pub struct Keys {
     pub flow_label: Key,
     /// Fragment identifications.
     pub fragment: Key,
+    /// SYN cookies; the key of a period derives from it.
+    pub cookie: Key,
 }
 
 fn generator(seed: [u8; 32], stream: Stream) -> ChaCha20Rng {
@@ -98,6 +112,7 @@ impl Keys {
             port_step: key(seed, Stream::PortStep),
             flow_label: key(seed, Stream::FlowLabel),
             fragment: key(seed, Stream::Fragment),
+            cookie: key(seed, Stream::Cookie),
         }
     }
 }
@@ -170,9 +185,11 @@ mod tests {
     #[test]
     fn every_use_of_a_seed_has_a_key_of_its_own() {
         let keys = Keys::new([1; 32]);
-        let all = [keys.tables, keys.sequence, keys.timestamp, keys.port_offset, keys.port_step, keys.flow_label, keys.fragment];
+        let all = [keys.tables, keys.sequence, keys.timestamp, keys.port_offset, keys.port_step, keys.flow_label, keys.fragment, keys.cookie];
         let hashes: HashSet<u64> = all.iter().map(|key| key.hash(b"the same bytes")).collect();
         assert_eq!(hashes.len(), all.len());
+        assert_ne!(keys.cookie.derive(1).hash(b"x"), keys.cookie.derive(2).hash(b"x"));
+        assert_eq!(keys.cookie.derive(1).hash(b"x"), keys.cookie.derive(1).hash(b"x"));
     }
 
     #[test]

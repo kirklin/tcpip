@@ -2,6 +2,7 @@
 
 pub mod congestion;
 pub(crate) mod conn;
+pub(crate) mod cookie;
 pub(crate) mod demux;
 pub(crate) mod input;
 pub(crate) mod listen;

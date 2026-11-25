@@ -105,6 +105,11 @@ pub struct TcpCounts {
     pub segments_sent: u64,
     /// Of those, the ones with data that had been sent before.
     pub segments_sent_again: u64,
+    /// SYNs that were answered with a cookie, as their listener had no room to remember
+    /// them.
+    pub cookies_sent: u64,
+    /// Connections that came of a cookie.
+    pub cookies_accepted: u64,
     /// Connections the stack opened.
     pub connections_opened: u64,
     /// Connections that peers opened and listeners took.
@@ -124,6 +129,8 @@ pub(crate) struct TcpCounters {
     pub segments_received: AtomicU64,
     pub segments_sent: AtomicU64,
     pub segments_sent_again: AtomicU64,
+    pub cookies_sent: AtomicU64,
+    pub cookies_accepted: AtomicU64,
     pub connections_opened: AtomicU64,
     pub connections_accepted: AtomicU64,
     pub resets_sent: AtomicU64,
@@ -241,6 +248,8 @@ impl Stats {
             segments_received: read(&self.tcp.segments_received),
             segments_sent: read(&self.tcp.segments_sent),
             segments_sent_again: read(&self.tcp.segments_sent_again),
+            cookies_sent: read(&self.tcp.cookies_sent),
+            cookies_accepted: read(&self.tcp.cookies_accepted),
             connections_opened: read(&self.tcp.connections_opened),
             connections_accepted: read(&self.tcp.connections_accepted),
             resets_sent: read(&self.tcp.resets_sent),

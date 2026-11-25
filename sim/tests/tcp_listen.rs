@@ -9,7 +9,7 @@ use std::time::Duration;
 use tcpip::tcp::State;
 use tcpip::wire::tcp::Flags;
 use tcpip::{DropReason, Error, Handshake, Interface, ListenOptions, Local, Reject, TcpListener};
-use tcpip_sim::{Peer, Script, poll_once};
+use tcpip_sim::{Peer, Script, now, poll_once};
 
 const ACK: Flags = Flags::ACK;
 const SYN: Flags = Flags::SYN;
@@ -159,18 +159,132 @@ fn a_listener_for_everything_learns_what_was_dialed() {
     assert_eq!(stream.local_addr(), Ok("93.184.216.34:443".parse().unwrap()));
 }
 
-#[test]
-fn a_listener_that_answers_at_once_drops_syns_it_has_no_room_for() {
+// SYN cookies.
+
+/// A listener on port 80 that remembers two handshakes at a time, with both places taken by
+/// peers that never finish theirs.
+fn full() -> (Script, TcpListener) {
     let mut script = Script::new();
-    let _listener = script.stack.tcp_listen(Local::Port(80), ListenOptions { backlog: 2, ..ListenOptions::default() }).unwrap();
+    let listener = script.stack.tcp_listen(Local::Port(80), ListenOptions { backlog: 2, ..ListenOptions::default() }).unwrap();
     for port in [50_001, 50_002] {
         let mut peer = Peer::new(&format!("10.0.0.2:{port}"), "10.0.0.1:80");
         peer.send(&mut script, SYN, b"");
         assert_eq!(peer.expect(&mut script).flags, SYN | ACK);
     }
-    Peer::v4(80).send(&mut script, SYN, b"");
+    assert_eq!(script.stack.connection_count(), 2);
+    (script, listener)
+}
+
+#[test]
+fn a_listener_without_room_answers_with_a_cookie() {
+    let (mut script, listener) = full();
+    let mut peer = Peer::v4(80);
+    peer.mss = Some(1400);
+    peer.wscale = Some(5);
+    peer.sack = true;
+    peer.timestamps = true;
+    peer.window = 1000;
+    peer.send(&mut script, SYN, b"");
+    let answer = peer.expect(&mut script);
+    assert_eq!((answer.flags, answer.ack), (SYN | ACK, peer.seq));
+    assert_eq!((answer.options.window_scale.is_some(), answer.options.sack_permitted, answer.options.timestamp.is_some()), (true, true, true));
+    // Nothing is remembered of it.
+    assert_eq!(script.stack.connection_count(), 2);
+    assert_eq!(script.stack.stats().tcp().cookies_sent, 1);
+    assert_eq!(script.stack.stats().dropped(DropReason::Backlog), 0);
+    // The acknowledgment brings the connection with it, and data at once.
+    script.sleep(Duration::from_millis(30));
+    peer.send(&mut script, ACK | Flags::PSH, b"with data");
+    assert_eq!(script.stack.connection_count(), 3);
+    assert_eq!(script.stack.stats().tcp().cookies_accepted, 1);
+    let incoming = listener.try_accept().unwrap();
+    assert_eq!((incoming.mss(), incoming.window_scale(), incoming.sack_permitted(), incoming.timestamps()), (Some(1380), Some(5), true, true));
+    let stream = now(incoming.accept()).unwrap();
+    assert_eq!(script.read(&stream), b"with data");
+    let info = stream.info();
+    // The largest size a cookie tells of that the peer takes, less the timestamps; the
+    // window as the peer scales it; the round trip, which the timestamp of a cookie makes
+    // longer by 63 ms at most.
+    assert_eq!((info.state, info.mss, info.peer_window), (State::Established, 1380 - 12, 1000 << 5));
+    assert!(info.smoothed_rtt.is_some_and(|rtt| rtt >= Duration::from_millis(30) && rtt < Duration::from_millis(94)), "{info:?}");
+    // The peer's permission to report what arrived is remembered too.
+    while script.next_sent().is_some() {}
+    let mut ahead = peer.segment(&script, ACK, b"later");
+    ahead.seq = peer.seq.wrapping_add(100);
+    script.inject(&ahead.build());
+    assert_eq!(peer.expect(&mut script).options.sack_blocks(), [(peer.seq.wrapping_add(100), peer.seq.wrapping_add(105))]);
+}
+
+#[test]
+fn a_cookie_without_a_timestamp_remembers_the_segment_size_alone() {
+    let (mut script, listener) = full();
+    let mut peer = Peer::v4(80);
+    peer.wscale = Some(5);
+    peer.sack = true;
+    peer.window = 1000;
+    peer.send(&mut script, SYN, b"");
+    let answer = peer.expect(&mut script);
+    assert_eq!((answer.options.window_scale, answer.options.sack_permitted, answer.options.mss), (None, false, Some(1460)));
+    peer.send(&mut script, ACK, b"");
+    let stream = now(listener.try_accept().unwrap().accept()).unwrap();
+    let info = stream.info();
+    assert_eq!((info.mss, info.peer_window), (1460, 1000));
+}
+
+#[test]
+fn an_acknowledgment_that_brings_no_cookie_of_the_listener_is_refused() {
+    let (mut script, listener) = full();
+    let mut peer = Peer::v4(80);
+    peer.send(&mut script, SYN, b"");
+    let answer = peer.expect(&mut script);
+    // A guess at the cookie.
+    let mut guess = peer.segment(&script, ACK, b"");
+    guess.ack = answer.seq.wrapping_add(1).wrapping_add(8);
+    script.inject(&guess.build());
+    assert_eq!(peer.expect(&mut script).flags, RST);
+    // The right one, from another port.
+    let mut other = peer.segment(&script, ACK, b"");
+    other.src_port = 40_001;
+    script.inject(&other.build());
+    assert!(script.expect().src == peer.stack.ip());
+    assert_eq!((script.stack.connection_count(), script.stack.stats().tcp().cookies_accepted), (2, 0));
+    // The right one, too late: a cookie is good for a minute or two.
+    script.sleep(secs(200));
+    while script.next_sent().is_some() {}
+    peer.send(&mut script, ACK, b"");
+    assert_eq!(peer.expect(&mut script).flags, RST);
+    assert_eq!(listener.try_accept().err(), Some(Error::WouldBlock));
+    // A listener that never gave out a cookie takes none.
+    let mut script = Script::new();
+    let _listener = script.stack.tcp_listen(Local::Port(80), ListenOptions::default()).unwrap();
+    let mut stray = Peer::v4(80);
+    stray.ack = 12_345;
+    stray.send(&mut script, ACK, b"");
+    assert_eq!(stray.expect(&mut script).flags, RST);
+}
+
+#[test]
+fn a_connection_from_a_cookie_needs_room_among_those_that_wait() {
+    let (mut script, listener) = full();
+    let mut peers = Vec::new();
+    for port in 0..3u16 {
+        let mut peer = Peer::new(&format!("10.0.0.2:{}", 42_000 + port), "10.0.0.1:80");
+        peer.send(&mut script, SYN, b"");
+        peer.expect(&mut script);
+        peers.push(peer);
+    }
+    // Two finish their handshakes and wait for the application; the third finds no room.
+    for peer in &mut peers {
+        peer.send(&mut script, ACK, b"");
+    }
+    assert_eq!((script.stack.stats().tcp().cookies_accepted, script.stack.stats().dropped(DropReason::Backlog)), (2, 1));
     script.expect_nothing();
-    assert_eq!((script.stack.connection_count(), script.stack.stats().dropped(DropReason::Backlog)), (2, 1));
+    // Once the application has taken one, the third gets in when it sends again.
+    let _stream = now(listener.try_accept().unwrap().accept()).unwrap();
+    let mut again = peers[2].segment(&script, ACK | Flags::PSH, b"hello?");
+    again.seq = peers[2].seq;
+    script.inject(&again.build());
+    assert_eq!(script.stack.stats().tcp().cookies_accepted, 3);
 }
 
 #[test]

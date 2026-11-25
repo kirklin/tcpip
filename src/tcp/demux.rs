@@ -2,17 +2,20 @@
 //! lock, then handed to their connections shard by shard.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use smallvec::SmallVec;
 use xtun_wire::checksum::Sum;
 
-use super::conn::{DECISION, LINGER, Tcb, flow_label, initial_sequence, timestamp_offset};
+use super::conn::{DECISION, DEFAULT_MSS_V4, DEFAULT_MSS_V6, LINGER, Tcb, flow_label, initial_sequence, timestamp_offset};
 use super::input::{self, Segment, negotiate};
+use super::listen::Listener;
 use super::recv::Chunks;
+use super::send::Stamp;
 use super::seq::before;
 use super::shard::{ConnId, Shard, Timer};
-use super::{Handshake, State, Tuple, output};
+use super::{Handshake, State, Tuple, cookie, output};
 use crate::buffer::{Chunk, Packer, Pool};
 use crate::error::Error;
 use crate::ip::{self, Context, Local, Origin, Packet};
@@ -315,10 +318,15 @@ fn open(context: &mut Context<'_>, shard: &mut Shard, index: usize, segment: Seg
         context.dropped(DropReason::NoConnection);
         return None;
     }
-    // A SYN opens a connection.
+    // A SYN opens a connection; an acknowledgment may be the answer to a cookie.
     let opens = flags.contains(Flags::SYN) && !flags.contains(Flags::ACK);
-    let listener = if opens { context.inner.listeners.find(segment.tuple.local) } else { None };
-    let Some(listener) = listener else {
+    let answers = flags.contains(Flags::ACK) && !flags.contains(Flags::SYN);
+    let listener = if opens || answers { context.inner.listeners.find(segment.tuple.local) } else { None };
+    let known = listener.filter(|listener| opens || (listener.options.handshake == Handshake::Immediate && listener.takes_cookies(context.now)));
+    let size = known.as_ref().filter(|_| answers).and_then(|_| {
+        cookie::check(&context.inner.keys, &segment.tuple, segment.seq.wrapping_sub(1), segment.ack.wrapping_sub(1), context.now)
+    });
+    let Some(listener) = known.filter(|_| opens || size.is_some()) else {
         context.dropped(DropReason::NoConnection);
         output::refuse(context, &segment);
         return None;
@@ -332,8 +340,17 @@ fn open(context: &mut Context<'_>, shard: &mut Shard, index: usize, segment: Seg
         context.dropped(DropReason::NoRoute);
         return None;
     };
+    if let Some(size) = size {
+        return from_cookie(context, shard, index, segment, listener, path, size);
+    }
     if !listener.admit() {
-        context.dropped(DropReason::Backlog);
+        if listener.options.handshake == Handshake::Immediate {
+            // No room to remember the handshake: the answer carries what is to be
+            // remembered, and the peer brings it back.
+            offer_cookie(context, &listener, &segment, path);
+        } else {
+            context.dropped(DropReason::Backlog);
+        }
         return None;
     }
     context.inner.connections.fetch_add(1, Ordering::Relaxed);
@@ -369,6 +386,84 @@ fn open(context: &mut Context<'_>, shard: &mut Shard, index: usize, segment: Seg
         conn.fail(context, Error::Closed);
         shard.put(conn);
     }
+    Some(id)
+}
+
+/// Answers a SYN that the listener has no room to remember with a SYN-ACK that carries a
+/// cookie (RFC 4987, section 3.6). Nothing is kept of the handshake.
+fn offer_cookie(context: &mut Context<'_>, listener: &Listener, segment: &Segment, path: ip::Path) {
+    let now = context.now;
+    let keys = &context.inner.keys;
+    let tuple = segment.tuple;
+    let default = if tuple.remote.is_ipv4() { DEFAULT_MSS_V4 } else { DEFAULT_MSS_V6 };
+    let named = segment.options.mss.map_or(default, u32::from).min(u32::from(u16::MAX)) as u16;
+    let iss = cookie::make(keys, &tuple, segment.seq, named, now);
+    // A connection as the SYN would have opened it, only to send its answer.
+    let mut conn = Tcb::new(tuple, State::SynReceived, listener.options.connection.clone(), iss, path.mtu(), now);
+    conn.flow_label = flow_label(keys, &tuple);
+    conn.port = segment.port;
+    conn.path = Some((path, context.config.version));
+    conn.rcv.irs = segment.seq;
+    negotiate(context, &mut conn, &segment.options);
+    if conn.ts.is_some() {
+        // The timestamp of the answer carries what the SYN offered besides.
+        let offer = cookie::Offer { window_scale: segment.options.window_scale, sack: segment.options.sack_permitted };
+        let clock = now.as_millis() as u32;
+        let stamped = cookie::stamp(clock.wrapping_add(timestamp_offset(keys, &tuple)), offer);
+        conn.ts_offset = stamped.wrapping_sub(clock);
+    } else {
+        // Nothing carries it: the connection will do without what cannot be remembered.
+        conn.sack = false;
+        conn.snd.wscale = 0;
+        conn.rcv.wscale = 0;
+    }
+    output::run(context, &mut conn);
+    listener.cookie_given(now);
+    context.inner.stats.tcp.cookies_sent.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Opens the connection that an acknowledgment with a valid cookie stands for: the handshake
+/// that the listener did not remember is done.
+fn from_cookie(context: &mut Context<'_>, shard: &mut Shard, index: usize, segment: Segment, listener: Arc<Listener>, path: ip::Path, size: u16) -> Option<ConnId> {
+    if !listener.admit_ready() {
+        // No room among those that wait for the application either. The peer sends again.
+        context.dropped(DropReason::Backlog);
+        return None;
+    }
+    let now = context.now;
+    let keys = &context.inner.keys;
+    let tuple = segment.tuple;
+    // The SYN as the cookie and the timestamp remember it.
+    let offer = segment.options.timestamp.map(|(_, echo)| cookie::offer(echo));
+    let syn = Options {
+        mss: Some(size),
+        window_scale: offer.and_then(|offer| offer.window_scale),
+        sack_permitted: offer.is_some_and(|offer| offer.sack),
+        timestamp: segment.options.timestamp.map(|(value, _)| (value, 0)),
+        ..Options::default()
+    };
+    let iss = segment.ack.wrapping_sub(1);
+    let mut conn = Box::new(Tcb::new(tuple, State::SynReceived, listener.options.connection.clone(), iss, path.mtu(), now));
+    conn.ts_offset = timestamp_offset(keys, &tuple);
+    conn.flow_label = flow_label(keys, &tuple);
+    conn.port = segment.port;
+    conn.path = Some((path, context.config.version));
+    conn.peer_syn = Some(Box::new((syn, segment.interface)));
+    conn.listener = Some(listener);
+    conn.rcv.irs = segment.seq.wrapping_sub(1);
+    negotiate(context, &mut conn, &syn);
+    // The answer to the SYN went out when the cookie was made. When, nobody knows: it
+    // counts as sent more than once, so that no round trip is measured by it.
+    conn.snd.nxt = 1;
+    conn.snd.records.sent(0, 1, now, Stamp::default());
+    conn.snd.records.resent(0, 1, now, Stamp::default());
+    context.inner.connections.fetch_add(1, Ordering::Relaxed);
+    context.inner.stats.tcp.connections_accepted.fetch_add(1, Ordering::Relaxed);
+    context.inner.stats.tcp.cookies_accepted.fetch_add(1, Ordering::Relaxed);
+    let id = shard.insert(index as u32, conn);
+    let mut conn = shard.take(id)?;
+    input::segment(context, &mut conn, segment);
+    shard.put(conn);
     Some(id)
 }
 
