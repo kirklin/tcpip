@@ -315,7 +315,7 @@ fn packets_leave_in_batches_in_order() {
 fn a_device_that_completes_checksums_gets_them_as_they_are() {
     // Nothing the IP layer sends on its own leaves a checksum to the device; the reply to an
     // echo request is complete either way.
-    let offload = Offload { checksum: true };
+    let offload = Offload { tcp_segments: true, checksum: true };
     let mut script = Script::with(Interface::ip().offload(offload));
     script.inject(&echo_request(Script::peer_v4(), Script::local_v4(), 1, 1, b"data"));
     let (_, sent) = script.next_sent().unwrap();

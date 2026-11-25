@@ -1,11 +1,14 @@
-//! Segments larger than a packet coming in: packets of one connection that follow one another
-//! in a batch are handled as one segment, as if the device had joined them.
+//! Segments larger than a packet. Coming in: packets of one connection that follow one
+//! another in a batch are handled as one segment, as if the device had joined them. Going
+//! out: a device that cuts segments itself gets up to 64 KiB at once.
 
 use bytes::Bytes;
+use tcpip::tcp::Algorithm;
 use tcpip::wire::tcp::Flags;
-use tcpip::{DropReason, ListenOptions, Received, TcpStream};
-use tcpip_sim::packet::{Segment, Tcp};
-use tcpip_sim::{Peer, Script};
+use tcpip::{DropReason, Interface, ListenOptions, Local, Offload, Received, TcpOptions, TcpStream};
+use tcpip_sim::packet::{Segment, Sent, Tcp, Transport};
+use tcpip_sim::{Peer, Script, now};
+use xtun_wire::{Gso, GsoKind};
 
 const ACK: Flags = Flags::ACK;
 const PSH: Flags = Flags::PSH;
@@ -180,4 +183,142 @@ fn frames_that_are_handed_over_are_joined_as_they_are() {
     assert!(data.len() == 8400 && in_order(&data));
     drop(first);
     assert_eq!(script.stack.memory_used(), 0);
+}
+
+// Going out.
+
+/// A connection through a device that cuts segments itself if `segments` says so, with Reno
+/// and without pacing, and a send buffer that takes whatever these tests write.
+fn sender(segments: bool, options: TcpOptions) -> (Script, Peer, TcpStream) {
+    let offload = Offload { tcp_segments: segments, checksum: true };
+    let mut script = Script::with(Interface::ip().offload(offload));
+    let connection = TcpOptions { congestion: Algorithm::Reno, pacing: false, send_buffer: (1 << 20, 4 << 20), ..options };
+    let listener = script.stack.tcp_listen(Local::Port(80), ListenOptions { connection, ..ListenOptions::default() }).unwrap();
+    let mut peer = Peer::v4(80);
+    peer.sack = true;
+    peer.wscale = Some(7);
+    peer.open(&mut script);
+    let stream = now(now(listener.accept()).unwrap().accept()).unwrap();
+    script.listeners.push(listener);
+    (script, peer, stream)
+}
+
+/// The packets the stack has handed to its device since the script last looked, each with
+/// the segment it carries.
+fn handed(script: &mut Script, peer: &mut Peer) -> Vec<(Sent, Segment)> {
+    let mut packets = Vec::new();
+    while let Some((_, sent)) = script.next_sent() {
+        let Transport::Tcp(segment) = sent.parse().transport else { panic!("{sent:?}") };
+        if segment.seq == peer.ack {
+            peer.ack = peer.ack.wrapping_add(segment.seq_len());
+        }
+        packets.push((sent, segment));
+    }
+    packets
+}
+
+#[test]
+fn a_device_that_cuts_segments_gets_them_whole() {
+    let (mut script, mut peer, stream) = sender(true, TcpOptions::default());
+    script.write(&stream, &vec![5u8; 30_000]);
+    let packets = handed(&mut script, &mut peer);
+    // The initial window in one piece: ten packets' worth, the headers once.
+    assert_eq!(packets.len(), 1);
+    let (sent, segment) = &packets[0];
+    assert_eq!(segment.data.len(), 14_600);
+    assert_eq!(sent.gso, Some(Gso { kind: GsoKind::Tcp4 { ecn: false }, segment_size: 1460, header_len: 40 }));
+    assert!(sent.partial, "the device completes the checksums of the packets it cuts");
+    assert_eq!((sent.bytes.len(), sent.pieces), (14_640, 1));
+    assert_eq!(stream.info().in_flight, 14_600);
+    // The window doubles. What is left is ten packets and a part of one: the part waits
+    // for the packets before it to be acknowledged, as Nagle's algorithm has it.
+    peer.send(&mut script, ACK, b"");
+    let packets = handed(&mut script, &mut peer);
+    assert_eq!(packets.iter().map(|(sent, segment)| (segment.data.len(), sent.gso.map(|gso| gso.segment_size))).collect::<Vec<_>>(), [(14_600, Some(1460))]);
+    peer.send(&mut script, ACK, b"");
+    let packets = handed(&mut script, &mut peer);
+    assert_eq!(packets.iter().map(|(sent, segment)| (segment.data.len(), sent.gso)).collect::<Vec<_>>(), [(800, None)]);
+    assert!(packets[0].1.flags.contains(PSH));
+}
+
+#[test]
+fn the_end_of_what_was_written_goes_with_the_segment_when_nothing_holds_it_back() {
+    let (mut script, mut peer, stream) = sender(true, TcpOptions { nodelay: true, ..TcpOptions::default() });
+    script.write(&stream, &vec![5u8; 8000]);
+    let packets = handed(&mut script, &mut peer);
+    // Five packets and 700 bytes, as one segment.
+    assert_eq!(packets.len(), 1);
+    assert_eq!((packets[0].1.data.len(), packets[0].0.gso.map(|gso| gso.segment_size)), (8000, Some(1460)));
+    assert!(packets[0].1.flags.contains(PSH));
+}
+
+#[test]
+fn a_device_that_takes_packets_gets_packets() {
+    let (mut script, mut peer, stream) = sender(false, TcpOptions::default());
+    script.write(&stream, &vec![5u8; 30_000]);
+    let packets = handed(&mut script, &mut peer);
+    assert_eq!(packets.len(), 10);
+    assert!(packets.iter().all(|(sent, segment)| segment.data.len() == 1460 && sent.gso.is_none() && sent.bytes.len() == 1500));
+}
+
+#[test]
+fn what_is_lost_of_a_segment_goes_again_in_whole_packets() {
+    let (mut script, mut peer, stream) = sender(true, TcpOptions::default());
+    script.write(&stream, &vec![5u8; 14_600]);
+    let first = handed(&mut script, &mut peer);
+    assert_eq!(first.len(), 1);
+    let base = first[0].1.seq;
+    // The peer has everything but the first two packets of the ten.
+    let mut report = peer.segment(&script, ACK, b"");
+    report.ack = base;
+    report.options.sack[0] = (base.wrapping_add(2920), base.wrapping_add(14_600));
+    report.options.sack_count = 1;
+    script.inject(&report.build());
+    // The record of the segment is cut where the report begins, and what is missing goes
+    // again as one segment of two packets: eight packets were delivered, so the window has
+    // room for both.
+    let again = handed(&mut script, &mut peer);
+    assert_eq!(again.iter().map(|(sent, segment)| (segment.seq.wrapping_sub(base), segment.data.len(), sent.gso.map(|gso| gso.segment_size))).collect::<Vec<_>>(), [(0, 2920, Some(1460))]);
+    let info = stream.info();
+    assert_eq!((info.bytes_lost, info.recoveries, info.bytes_retransmitted), (2920, 1, 2920));
+    let mut ack = peer.segment(&script, ACK, b"");
+    ack.ack = base.wrapping_add(14_600);
+    script.inject(&ack.build());
+    assert_eq!(stream.info().in_flight, 0);
+}
+
+#[test]
+fn a_timeout_sends_one_packet_of_a_segment_again() {
+    let (mut script, mut peer, stream) = sender(true, TcpOptions::default());
+    script.write(&stream, &vec![5u8; 14_600]);
+    let first = handed(&mut script, &mut peer);
+    // No probe on this connection: its peer has measured no round trip worth the name, so
+    // the probe is due when the timeout is.
+    script.sleep(std::time::Duration::from_millis(200));
+    let again = handed(&mut script, &mut peer);
+    assert_eq!(again.iter().map(|(sent, segment)| (segment.seq, segment.data.len(), sent.gso)).collect::<Vec<_>>().len(), 1);
+    assert!(again[0].1.data.len() <= 1460 && again[0].0.gso.is_none(), "{:?}", again[0].1);
+    let _ = (first, stream);
+}
+
+#[test]
+fn data_in_more_pieces_than_a_packet_refers_to_goes_in_several_segments() {
+    let (mut script, mut peer, stream) = sender(true, TcpOptions::default());
+    // The window is full of one write; 1,100 writes of seven bytes wait behind it.
+    script.write(&stream, &vec![5u8; 14_600]);
+    assert_eq!(handed(&mut script, &mut peer).len(), 1);
+    for _ in 0..1100 {
+        let mut piece = Bytes::from_static(b"sevenby");
+        assert_eq!(stream.try_send(&mut piece), Ok(7));
+    }
+    script.collect();
+    assert!(handed(&mut script, &mut peer).is_empty());
+    peer.send(&mut script, ACK, b"");
+    let packets = handed(&mut script, &mut peer);
+    // 1,022 pieces are 7,154 bytes: four whole packets of them go, in 835 pieces, the last
+    // one cut. A packet follows; the 400 bytes behind it wait for an acknowledgment.
+    assert_eq!(packets.iter().map(|(sent, segment)| (segment.data.len(), sent.pieces)).collect::<Vec<_>>(), [(5840, 835), (1460, 209)]);
+    peer.send(&mut script, ACK, b"");
+    let packets = handed(&mut script, &mut peer);
+    assert_eq!(packets.iter().map(|(_, segment)| segment.data.len()).collect::<Vec<_>>(), [400]);
 }

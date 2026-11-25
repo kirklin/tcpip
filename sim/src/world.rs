@@ -235,7 +235,22 @@ impl World {
             let mut packets = Vec::new();
             self.ports[index].output(self.now, &mut |batch| {
                 for packet in batch {
-                    packets.push(Sent::of(packet).bytes);
+                    let Some(gso) = packet.gso else {
+                        packets.push(Sent::of(packet).bytes);
+                        continue;
+                    };
+                    // A segment for the device to cut: the link carries the packets it
+                    // stands for, cut the way a device of xtun cuts them.
+                    let mut whole = packet.head.to_vec();
+                    for piece in packet.body {
+                        whole.extend_from_slice(piece);
+                    }
+                    let mut frame = xtun_wire::Frame::new(&mut whole, packet.checksum, Some(gso)).expect("a segment that can be cut as it is marked");
+                    let mut cut = frame.segments();
+                    while let Some(mut each) = cut.next() {
+                        each.complete_checksum();
+                        packets.push(each.data().to_vec());
+                    }
                 }
             });
             for packet in packets {

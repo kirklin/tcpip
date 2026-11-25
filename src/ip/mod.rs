@@ -46,6 +46,7 @@ struct Looped {
     bytes: Bytes,
     memory: usize,
     checksum: Checksum,
+    gso: Option<Gso>,
 }
 
 impl<'s> Context<'s> {
@@ -75,7 +76,7 @@ impl<'s> Context<'s> {
         while let Some(packet) = self.looped.pop_front() {
             let loopback = self.config.loopback().clone();
             let origin = Origin::Handed { bytes: &packet.bytes, memory: packet.memory };
-            let arrival = Arrival { iface: &loopback, port: 0, origin, checksum: packet.checksum, gso: None };
+            let arrival = Arrival { iface: &loopback, port: 0, origin, checksum: packet.checksum, gso: packet.gso };
             let mut batch = Batch::new();
             input_packet(&mut self, arrival, &packet.bytes, &mut batch);
             batch.run(&mut self);
@@ -405,6 +406,8 @@ pub(crate) struct Egress {
     /// How far the transport checksum is done; a partial one counts from the start of
     /// `header`.
     pub checksum: Checksum,
+    /// Set for a segment that the device is to cut; its header length is filled in here.
+    pub gso: Option<Gso>,
     /// The port of the interface the packet leaves through.
     pub port: usize,
     /// Whether the memory of `body` is counted by whoever sends it. The body of a packet that
@@ -426,6 +429,7 @@ impl Egress {
             header: SmallVec::new(),
             body: SmallVec::new(),
             checksum: Checksum::Valid,
+            gso: None,
             port: 0,
             counted: false,
         }
@@ -499,10 +503,11 @@ pub(crate) fn send(context: &mut Context<'_>, path: &Path, mut egress: Egress) -
             Checksum::Partial { start, offset } => Checksum::Partial { start: start + ip_len as u16, offset },
             other => other,
         };
-        context.looped.push_back(Looped { bytes, memory, checksum });
+        let gso = egress.gso.map(|gso| Gso { header_len: (ip_len + transport_len) as u16, ..gso });
+        context.looped.push_back(Looped { bytes, memory, checksum, gso });
         return Ok(());
     }
-    if total > path.mtu() {
+    if egress.gso.is_none() && total > path.mtu() {
         context.dropped(DropReason::TooBig);
         return Err(Error::MessageTooLong);
     }
@@ -518,7 +523,8 @@ pub(crate) fn send(context: &mut Context<'_>, path: &Path, mut egress: Egress) -
         }
         other => other,
     };
-    let packet = Queued { head, body: std::mem::take(&mut egress.body), checksum, gso: None, charge: 0 };
+    let gso = egress.gso.map(|gso| Gso { header_len: (transport + transport_len) as u16, ..gso });
+    let packet = Queued { head, body: std::mem::take(&mut egress.body), checksum, gso, charge: 0 };
     push(context, iface, egress.port, egress.counted, packet);
     Ok(())
 }

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tcpip::tcp::Algorithm;
-use tcpip::{DropReason, Error, Instant, Interface, InterfaceBuilder, ListenOptions, Local, Route, Stack, TcpListener, TcpOptions, TcpStream};
+use tcpip::{DropReason, Error, Instant, Interface, InterfaceBuilder, ListenOptions, Local, Offload, Route, Stack, TcpListener, TcpOptions, TcpStream};
 use tcpip_sim::{Link, World};
 
 /// A stack with one interface that `builder` describes, the address `10.1.0.<host>/24` and a
@@ -280,6 +280,29 @@ fn a_link_that_loses_at_random_does_not_starve_a_sender_that_measures_its_rate()
     let (reno, bbr) = (took(0), took(2));
     assert!(bbr < Duration::from_secs(8), "bbr took {bbr:?}");
     assert!(bbr * 2 < reno, "bbr took {bbr:?}, reno {reno:?}");
+}
+
+#[test]
+fn devices_that_cut_segments_carry_the_same_data() {
+    // The stacks hand their devices segments of up to 64 KiB, which the devices cut into
+    // packets; the packets of a batch are joined again where they arrive. The link loses
+    // and reorders packets, not segments.
+    let offload = Offload { tcp_segments: true, checksum: true };
+    for (name, options) in algorithms() {
+        let clean = Link::with_delay(ms(5));
+        let through = |_: u8| Interface::ip().offload(offload);
+        let outcome = transfer_through(&through, 21, clean.clone(), clean, 4 << 20, 4 << 20, Duration::from_secs(600), options.clone());
+        assert_eq!(outcome.retransmitted, (0, 0), "{name}");
+        // Far fewer segments than packets, in both directions.
+        for stack in [&outcome.stacks.0, &outcome.stacks.1] {
+            let counts = stack.stats().tcp();
+            assert!(counts.segments_received * 4 < counts.packets_received, "{name}: {counts:?}");
+            assert!(counts.segments_sent * 4 < stack.stats().traffic().tx_bytes / 1500, "{name}: {counts:?}");
+        }
+        let rough = Link { loss: 10_000, reorder: 20_000, ..Link::with_delay(ms(5)) };
+        let outcome = transfer_through(&through, 22, rough.clone(), rough, 1 << 20, 1 << 20, Duration::from_secs(3600), options);
+        assert!(outcome.retransmitted.0 > 0 && outcome.retransmitted.1 > 0, "{name}");
+    }
 }
 
 #[test]

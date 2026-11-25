@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 publish = false
-description = "TCP and ICMP over IPv4 and IPv6 in user space: IP packets on one side, connections on the other, with segments of up to 64 KiB taken whole"
+description = "TCP and ICMP over IPv4 and IPv6 in user space: IP packets on one side, connections on the other, with segments of up to 64 KiB taken and handed over whole"
 
 [features]
 default = ["tokio"]

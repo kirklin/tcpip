@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use smallvec::SmallVec;
-use xtun_wire::Checksum;
+use xtun_wire::{Checksum, Gso, GsoKind};
 
 use super::congestion::initial_window;
-use super::conn::{MAX_PROBE_INTERVAL, MAX_RETRIES, Probe, REROUTE_RETRIES, SYN_ACK_RETRIES, SYN_RETRIES, Tcb, mss_for};
+use super::conn::{MAX_PROBE_INTERVAL, MAX_RETRIES, Probe, REROUTE_RETRIES, SYN_ACK_RETRIES, SYN_RETRIES, Tcb, headers_len, mss_for};
 use super::input::Segment;
 use super::recovery::{self, Wait};
 use super::rtt::MAX_RTO;
@@ -286,7 +286,13 @@ fn transmit(context: &mut Context<'_>, conn: &mut Tcb, path: &Path, mut load: Lo
     let window = if load.syn { (conn.rcv.edge - conn.rcv.nxt).min(65_535) as u16 } else { select_window(conn) };
     let head = Head { seq: conn.seq(load.start), ack: if acks { conn.ack_number() } else { 0 }, flags, window, options };
     let tuple = conn.tuple;
-    let egress = Marks::of(conn).egress(&tuple);
+    let mut egress = Marks::of(conn).egress(&tuple);
+    if load.len > mss {
+        // More than a packet holds: the device cuts it into packets of the size the
+        // connection sends.
+        let kind = if tuple.remote.is_ipv4() { GsoKind::Tcp4 { ecn: false } } else { GsoKind::Tcp6 { ecn: false } };
+        egress.gso = Some(Gso { kind, segment_size: conn.snd.mss as u16, header_len: 0 });
+    }
     let _ = emit(context, path, &tuple, head, body, egress);
 
     let seq_len = load.len + u64::from(load.syn) + u64::from(load.fin);
@@ -363,9 +369,30 @@ struct Urgency {
     beyond_window: bool,
 }
 
+/// The most data a segment of the connection carries on `path`: what one packet holds, or as
+/// many whole packets as a segment of 64 KiB holds where the device cuts segments itself.
+fn segment_limit(conn: &Tcb, path: &Path) -> u64 {
+    let mss = u64::from(conn.snd.mss);
+    if !path.interface.offload.tcp_segments {
+        return mss;
+    }
+    let headers = (headers_len(conn.tuple.remote.ip()) + tcp::MAX_OPTIONS_LEN) as u64;
+    ((65_535 - headers) / mss).max(1) * mss
+}
+
+/// Cuts a segment that is to go out down to `most` bytes of data, keeping whole packets
+/// where it is longer than one.
+fn shorten(load: &mut Load, most: u64, mss: u64) {
+    let most = most.max(mss);
+    if load.len > most {
+        load.len = most - most % mss;
+        load.fin = false;
+    }
+}
+
 /// The next new thing to send, if anything may be sent now, and whether it was the
-/// congestion window that held data back.
-fn next_new(conn: &mut Tcb, urgency: Urgency) -> (Option<Load>, bool) {
+/// congestion window that held data back. A segment carries `most` bytes of data at most.
+fn next_new(conn: &mut Tcb, urgency: Urgency, most: u64) -> (Option<Load>, bool) {
     match conn.state {
         State::SynSent | State::SynReceived if conn.snd.nxt == 0 => {
             return (Some(Load { start: 0, len: 0, syn: true, fin: false, again: false }), false);
@@ -386,7 +413,7 @@ fn next_new(conn: &mut Tcb, urgency: Urgency) -> (Option<Load>, bool) {
     let window_room = (snd.una + snd.wnd).saturating_sub(snd.nxt);
     let congestion_room = if urgency.beyond_window { u64::MAX } else { u64::from(snd.cc.window()).saturating_sub(in_flight) };
     let mss = u64::from(snd.mss);
-    let mut len = available.min(window_room).min(congestion_room).min(mss);
+    let mut len = available.min(window_room).min(congestion_room).min(most);
     let limited = congestion_room <= available.min(window_room) && congestion_room < mss;
     if available > 0 {
         if len == 0 {
@@ -431,7 +458,7 @@ fn next_new(conn: &mut Tcb, urgency: Urgency) -> (Option<Load>, bool) {
 /// Sends the probe for the loss of the end of a flight: new data if there is any and the
 /// peer's window takes it, or else the last of what was sent (RFC 8985, section 7.3).
 fn send_probe(context: &mut Context<'_>, conn: &mut Tcb, path: &Path) {
-    let (new, _) = next_new(conn, Urgency { eager: true, beyond_window: true });
+    let (new, _) = next_new(conn, Urgency { eager: true, beyond_window: true }, u64::from(conn.snd.mss));
     let load = match new {
         Some(load) => load,
         None => {
@@ -481,6 +508,7 @@ pub(crate) fn run(context: &mut Context<'_>, conn: &mut Tcb) {
     if !matches!(conn.state, State::Closed | State::TimeWait) {
         let now = context.now;
         let mss = u64::from(conn.snd.mss);
+        let most = segment_limit(conn, &path);
         let mut sent = false;
         let mut limited = false;
         if std::mem::take(&mut conn.snd.loss.frto_new) {
@@ -488,7 +516,7 @@ pub(crate) fn run(context: &mut Context<'_>, conn: &mut Tcb) {
             // data go out, and what the peer makes of them tells whether the timeout was
             // needed (RFC 5682, section 3.1, step 2.b).
             for _ in 0..2 {
-                let (Some(load), _) = next_new(conn, Urgency { eager: true, beyond_window: false }) else { break };
+                let (Some(load), _) = next_new(conn, Urgency { eager: true, beyond_window: false }, mss) else { break };
                 transmit(context, conn, &path, load);
             }
             if conn.snd.nxt > conn.snd.loss.high {
@@ -507,7 +535,7 @@ pub(crate) fn run(context: &mut Context<'_>, conn: &mut Tcb) {
             let in_flight = conn.in_flight();
             let window = u64::from(conn.snd.cc.window());
             let lost = if conn.snd.loss.hold_lost { None } else { conn.snd.records.next_lost() };
-            let load = if let Some((start, end)) = lost {
+            let mut load = if let Some((start, end)) = lost {
                 if in_flight >= window {
                     limited = true;
                     break;
@@ -515,7 +543,9 @@ pub(crate) fn run(context: &mut Context<'_>, conn: &mut Tcb) {
                 let (syn, fin) = (start == 0, conn.snd.fin.is_some_and(|fin| fin < end && fin >= start));
                 let data_end = end - u64::from(fin);
                 let data_start = start + u64::from(syn);
-                let mut len = (data_end - data_start).min(mss);
+                // As many whole packets as the window has room for, one at the least.
+                let room = window - in_flight;
+                let mut len = (data_end - data_start).min(most).min((room - room % mss).max(mss));
                 // What goes again stays within the window the peer has left open (RFC 9293,
                 // section 3.8.6.1). Only the oldest outstanding data goes beyond it, as a
                 // probe of a window that has closed on it.
@@ -531,14 +561,15 @@ pub(crate) fn run(context: &mut Context<'_>, conn: &mut Tcb) {
                 let fin = fin && data_start + len == data_end;
                 Load { start, len, syn, fin, again: true }
             } else {
-                let (load, held_by_window) = next_new(conn, Urgency::default());
+                let (load, held_by_window) = next_new(conn, Urgency::default(), most);
                 limited |= held_by_window;
                 let Some(load) = load else { break };
                 load
             };
-            // Data goes out no faster than the pace of the connection lets it.
-            if load.len > 0 && paced(conn, now).is_none() {
-                break;
+            if load.len > 0 {
+                // No more at once than the pace lets out in one go.
+                let Some(burst) = paced(conn, now) else { break };
+                shorten(&mut load, burst, mss);
             }
             transmit(context, conn, &path, load);
             sent = true;
