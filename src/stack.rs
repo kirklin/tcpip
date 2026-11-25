@@ -198,6 +198,7 @@ impl Config {
 #[derive(Clone)]
 pub struct Builder {
     seed: [u8; 32],
+    memory_limit: u64,
     shards: usize,
     connections: usize,
     let_go: usize,
@@ -206,7 +207,7 @@ pub struct Builder {
 
 impl std::fmt::Debug for Builder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Builder").field("shards", &self.shards).field("connections", &self.connections).finish_non_exhaustive()
+        f.debug_struct("Builder").field("memory_limit", &self.memory_limit).field("shards", &self.shards).field("connections", &self.connections).finish_non_exhaustive()
     }
 }
 
@@ -274,6 +275,12 @@ impl Builder {
         self
     }
 
+    /// How much memory the queues of the stack may hold in all; 256 MiB unless set.
+    pub fn memory_limit(mut self, bytes: u64) -> Builder {
+        self.memory_limit = bytes;
+        self
+    }
+
     /// Into how many parts, each with a lock of its own, the connections are divided; 64
     /// unless set.
     pub fn shards(mut self, shards: usize) -> Builder {
@@ -292,7 +299,7 @@ impl Builder {
         Stack {
             inner: Arc::new(Inner {
                 pool: Pool::new(),
-                memory: Memory::default(),
+                memory: Memory::new(self.memory_limit),
                 stats: Stats::default(),
                 now: AtomicU64::new(now.as_nanos()),
                 config: RwLock::new(Arc::new(config)),
@@ -421,9 +428,10 @@ impl std::fmt::Debug for Stack {
 }
 
 impl Stack {
-    /// A stack with a seed of zeros and 64 shards, to be changed before it is built.
+    /// A stack with a seed of zeros, a memory limit of 256 MiB and 64 shards, to be changed
+    /// before it is built.
     pub fn builder() -> Builder {
-        Builder { seed: [0; 32], shards: 64, connections: 262_144, let_go: 16_384, clock: None }
+        Builder { seed: [0; 32], memory_limit: 256 << 20, shards: 64, connections: 262_144, let_go: 16_384, clock: None }
     }
 
     /// Adds an interface.

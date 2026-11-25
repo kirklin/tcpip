@@ -184,7 +184,7 @@ fn find_path(context: &mut Context<'_>, conn: &mut Tcb) -> Option<Path> {
 /// The window field for a segment, and with it how far the peer may send. The edge up to which
 /// data is taken never moves back, and moves on only by a segment or by half the buffer at a
 /// time, whichever is less (RFC 9293, section 3.8.6.2.2).
-fn select_window(conn: &mut Tcb) -> u16 {
+fn select_window(context: &Context<'_>, conn: &mut Tcb) -> u16 {
     let rcv = &mut conn.rcv;
     let max = 65_535u64 << rcv.wscale;
     // Data that the buffer had room for is taken even beyond the edge the peer was told of.
@@ -193,7 +193,8 @@ fn select_window(conn: &mut Tcb) -> u16 {
     // of lies within the memory that was left when it was told.
     let offered = rcv.nxt + (rcv.window().min(max) >> rcv.wscale << rcv.wscale);
     let step = rcv.step(u64::from(conn.snd.mss));
-    if offered >= rcv.edge + step {
+    let pressed = context.inner.memory.pressure() != crate::buffer::Pressure::Low;
+    if offered >= rcv.edge + step && !(pressed && rcv.edge > rcv.nxt) {
         rcv.edge = offered;
     }
     // Once data has moved RCV.NXT by less than a unit, the field says an edge up to a unit
@@ -286,7 +287,7 @@ fn transmit(context: &mut Context<'_>, conn: &mut Tcb, path: &Path, mut load: Lo
     if load.fin {
         flags |= Flags::FIN;
     }
-    let window = if load.syn { (conn.rcv.edge - conn.rcv.nxt).min(65_535) as u16 } else { select_window(conn) };
+    let window = if load.syn { (conn.rcv.edge - conn.rcv.nxt).min(65_535) as u16 } else { select_window(context, conn) };
     let head = Head { seq: conn.seq(load.start), ack: if acks { conn.ack_number() } else { 0 }, flags, window, options };
     let tuple = conn.tuple;
     let mut egress = Marks::of(conn).egress(&tuple);
@@ -607,7 +608,7 @@ pub(crate) fn run(context: &mut Context<'_>, conn: &mut Tcb) {
                 seq: conn.seq(conn.snd.una).wrapping_sub(1),
                 ack: conn.ack_number(),
                 flags: Flags::ACK,
-                window: select_window(conn),
+                window: select_window(context, conn),
                 options: Options { timestamp: conn.ts.map(|ts| (conn.timestamp(context.now), ts.recent)), ..Options::default() },
             };
             let tuple = conn.tuple;

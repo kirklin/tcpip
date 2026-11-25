@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tcpip::tcp::Algorithm;
 use tcpip::wire::tcp::Flags;
-use tcpip::{DropReason, ListenOptions, Local, Received, TcpOptions, TcpStream};
+use tcpip::{DropReason, Error, Interface, ListenOptions, Local, Received, Stack, TcpOptions, TcpStream};
 use tcpip_sim::packet::Segment;
 use tcpip_sim::{Peer, Script, now};
 
@@ -162,3 +162,84 @@ fn the_send_buffer_holds_two_congestion_windows() {
     assert_eq!(stream.info().send_buffer, 4 << 20);
 }
 
+#[test]
+fn a_write_takes_no_more_than_the_stack_has_left() {
+    // A stack that may count 100,000 bytes, 60,000 of them taken by a connection whose
+    // application does not read.
+    let mut script = Script::with_stack(Stack::builder().memory_limit(100_000), Interface::ip());
+    let (mut hoarder, _hoard) = open(&mut script, 80, 40_000, TcpOptions::default());
+    send(&mut script, &mut hoarder, 60_000);
+    while script.next_sent().is_some() {}
+    // A connection whose send buffer takes a megabyte from the start takes what the stack
+    // has left, and then nothing.
+    let options = TcpOptions { send_buffer: (1 << 20, 4 << 20), ..TcpOptions::default() };
+    let (mut peer, stream) = open(&mut script, 81, 40_001, options);
+    let mut data = Bytes::from(vec![5u8; 1 << 20]);
+    let left = 100_000 - script.stack.memory_used();
+    assert_eq!(stream.try_send(&mut data).unwrap() as u64, left);
+    assert_eq!(stream.try_send(&mut data), Err(Error::WouldBlock));
+    // The headers of the segments in the output queue are counted until they leave.
+    script.collect();
+    assert_eq!(script.stack.memory_used(), 100_000);
+    // What the peer acknowledges is freed, and the next write takes that much.
+    let before = peer.ack;
+    while script.next_sent_pending() {
+        peer.expect(&mut script);
+    }
+    let acknowledged = u64::from(peer.ack.wrapping_sub(before));
+    assert!(acknowledged > 0);
+    peer.send(&mut script, ACK, b"");
+    assert_eq!(script.stack.memory_used(), 100_000 - acknowledged);
+    assert_eq!(stream.try_send(&mut data).unwrap() as u64, acknowledged);
+    script.collect();
+    assert_eq!(script.stack.memory_used(), 100_000);
+    // At the limit, a connection still fills what it has reserved: two segments.
+    let (_, other) = open(&mut script, 82, 40_002, TcpOptions::default());
+    let mut more = Bytes::from(vec![6u8; 10_000]);
+    assert_eq!(other.try_send(&mut more).unwrap(), 2 * other.info().mss as usize);
+    assert_eq!(other.try_send(&mut more), Err(Error::WouldBlock));
+}
+
+#[test]
+fn a_stack_that_is_short_of_memory_gives_up_what_waits_behind_gaps() {
+    // A stack that may count 100,000 bytes, three quarters of them taken by one connection
+    // whose application does not read.
+    let mut script = Script::with_stack(Stack::builder().memory_limit(100_000), Interface::ip());
+    let (mut hoarder, hoard) = open(&mut script, 80, 40_000, TcpOptions::default());
+    send(&mut script, &mut hoarder, 60_000);
+    send(&mut script, &mut hoarder, 16_000);
+    assert_eq!(hoard.info().receive_queued, 76_000);
+    assert!(script.stack.memory_used() >= 75_000);
+    while script.next_sent().is_some() {}
+    let (mut peer, stream) = open(&mut script, 81, 40_001, TcpOptions::default());
+    let base = peer.seq;
+    let inject = |script: &mut Script, peer: &Peer, offset: u32| {
+        let mut segment = peer.segment(script, ACK, &[1u8; 1000]);
+        segment.seq = base.wrapping_add(offset);
+        script.inject(&segment.build());
+    };
+    let at = |script: &mut Script, peer: &mut Peer, offset: u32| {
+        inject(script, peer, offset);
+        let ack = peer.expect(script);
+        ack.options.sack_blocks().iter().map(|(left, right)| (left.wrapping_sub(base), right.wrapping_sub(base))).collect::<Vec<_>>()
+    };
+    // Two packets behind a gap are what a connection may hold whatever the stack holds.
+    assert_eq!(at(&mut script, &mut peer, 3000), [(3000, 4000)]);
+    assert_eq!(at(&mut script, &mut peer, 5000), [(5000, 6000), (3000, 4000)]);
+    // A third one, farther on than the others: it is the one to go, and nothing is said of
+    // it.
+    inject(&mut script, &peer, 7000);
+    script.expect_nothing();
+    assert_eq!(script.stack.stats().dropped(DropReason::MemoryLimit), 1);
+    // One that lies before them takes the place of the farthest.
+    assert_eq!(at(&mut script, &mut peer, 1000), [(1000, 2000), (3000, 4000)]);
+    // Data in order is taken as long as the stack has memory at all, and it too takes the
+    // place of what waits farthest behind a gap.
+    assert_eq!(at(&mut script, &mut peer, 0), []);
+    assert_eq!(stream.info().receive_queued, 2000);
+    assert_eq!(script.stack.stats().dropped(DropReason::MemoryLimit), 1);
+    // Nothing grows meanwhile.
+    assert_eq!(script.read(&stream).len(), 2000);
+    script.sleep(ms(200));
+    assert_eq!(stream.info().receive_buffer, 128 << 10);
+}

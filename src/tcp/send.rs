@@ -662,7 +662,7 @@ mod tests {
 
     #[test]
     fn the_queue_hands_out_slices_and_gives_up_what_is_acknowledged() {
-        let memory = Memory::default();
+        let memory = Memory::new(1 << 20);
         let mut queue = SendQueue::new(1);
         queue.push(&memory, Chunk::plain(Bytes::from_static(b"hello ")));
         queue.push(&memory, Chunk::plain(Bytes::new()));
@@ -900,7 +900,7 @@ mod tests {
             pieces in prop::collection::vec(1usize..300, 1..20),
             steps in prop::collection::vec((0usize..6000, 0usize..400, 0usize..6000), 0..40),
         ) {
-            let memory = Memory::default();
+            let memory = Memory::new(1 << 30);
             let mut queue = SendQueue::new(1);
             let mut stream = Vec::new();
             for len in pieces {

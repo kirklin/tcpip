@@ -47,6 +47,8 @@ reasons! {
     TooBig,
     /// The output queue of the port is full.
     QueueFull,
+    /// The memory limit of the stack is reached.
+    MemoryLimit,
     /// The receive buffer of the connection is full.
     ReceiveBuffer,
     /// The ICMP message is one the stack does not act on.

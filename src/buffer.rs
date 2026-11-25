@@ -357,13 +357,30 @@ impl Packedup {
     }
 }
 
-/// The count of the memory a stack holds. It starts at zero.
-#[derive(Debug, Default)]
+/// How far the memory of a stack is used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Pressure {
+    /// Below three quarters of the limit: buffers may grow.
+    Low,
+    /// Between three quarters and all of the limit: buffers stop growing.
+    High,
+    /// At the limit: only what a connection has reserved is taken.
+    Full,
+}
+
+/// The count of the memory a stack holds, against its limit.
+#[derive(Debug)]
 pub struct Memory {
     used: AtomicU64,
+    limit: u64,
 }
 
 impl Memory {
+    /// A count that starts at zero.
+    pub fn new(limit: u64) -> Memory {
+        Memory { used: AtomicU64::new(0), limit }
+    }
+
     /// Counts `bytes` more.
     pub fn charge(&self, bytes: u64) {
         self.used.fetch_add(bytes, Ordering::Relaxed);
@@ -378,6 +395,23 @@ impl Memory {
     /// How many bytes are counted.
     pub fn used(&self) -> u64 {
         self.used.load(Ordering::Relaxed)
+    }
+
+    /// The limit.
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    /// How far the limit is used.
+    pub fn pressure(&self) -> Pressure {
+        let used = self.used();
+        if used >= self.limit {
+            Pressure::Full
+        } else if used >= self.limit / 4 * 3 {
+            Pressure::High
+        } else {
+            Pressure::Low
+        }
     }
 }
 
@@ -462,6 +496,20 @@ mod tests {
         let mut empty = Chunk::plain(Bytes::new());
         assert_eq!(empty.split_to(0).charge, 0);
         assert_eq!(Chunk::plain(Bytes::from_static(b"abc")).charge, 3);
+    }
+
+    #[test]
+    fn pressure_follows_the_limit() {
+        let memory = Memory::new(1_000);
+        assert_eq!(memory.pressure(), Pressure::Low);
+        memory.charge(749);
+        assert_eq!(memory.pressure(), Pressure::Low);
+        memory.charge(1);
+        assert_eq!(memory.pressure(), Pressure::High);
+        memory.charge(250);
+        assert_eq!((memory.pressure(), memory.used()), (Pressure::Full, 1_000));
+        memory.release(1_000);
+        assert_eq!((memory.pressure(), memory.used()), (Pressure::Low, 0));
     }
 
     proptest! {

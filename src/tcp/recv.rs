@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use smallvec::SmallVec;
 
-use crate::buffer::{Chunk, Memory, Pool};
+use crate::buffer::{Chunk, Memory, Pool, Pressure};
 use crate::stats::DropReason;
 use crate::time::Instant;
 
@@ -123,7 +123,7 @@ pub(crate) struct Receiver {
     pub taken: u64,
     /// How much of the memory counted for received data is payload, in 1/1024.
     pub ratio: u64,
-    /// What a connection may hold even when its buffer is full.
+    /// What a connection may hold whatever the rest of the stack holds.
     pub reserve: u64,
     /// What the size of the buffer follows.
     pub tuning: Tuning,
@@ -187,8 +187,9 @@ impl Receiver {
     /// twice the share that the amount has grown by, so that a sender that doubles its rate
     /// every round trip is not held back by the window; no more than `most`. `rtt` is the
     /// round-trip time of the sending half, for a connection whose receiving half has
-    /// measured none.
-    pub fn tune(&mut self, now: Instant, rtt: Option<Duration>, mss: u64, most: u64) {
+    /// measured none. With `grow` unset the buffer stays as it is: the stack is short of
+    /// memory.
+    pub fn tune(&mut self, now: Instant, rtt: Option<Duration>, mss: u64, most: u64, grow: bool) {
         let Some(rtt) = self.tuning.rtt.or(rtt) else { return };
         let tuning = &mut self.tuning;
         if now.since(tuning.since) < rtt {
@@ -196,13 +197,15 @@ impl Receiver {
         }
         let taken = self.taken.saturating_sub(tuning.taken);
         if taken > tuning.most {
-            let mut window = u128::from(taken) * 2 + 16 * u128::from(mss);
-            if tuning.most > 0 {
-                window += 2 * window * u128::from(taken - tuning.most) / u128::from(tuning.most);
+            if grow {
+                let mut window = u128::from(taken) * 2 + 16 * u128::from(mss);
+                if tuning.most > 0 {
+                    window += 2 * window * u128::from(taken - tuning.most) / u128::from(tuning.most);
+                }
+                // The payload, in the memory that payload has been arriving in.
+                let wanted = (window * 1024 / u128::from(self.ratio.max(1))).min(u128::from(most)) as u64;
+                self.buffer = self.buffer.max(wanted);
             }
-            // The payload, in the memory that payload has been arriving in.
-            let wanted = (window * 1024 / u128::from(self.ratio.max(1))).min(u128::from(most)) as u64;
-            self.buffer = self.buffer.max(wanted);
             tuning.most = taken;
         }
         tuning.since = now;
@@ -372,12 +375,32 @@ impl Receiver {
         if self.charged + self.ooo_charged + charge > self.buffer {
             self.prune(memory, charge);
         }
+        if memory.pressure() != Pressure::Low {
+            // The stack is short of memory. The connection makes room for the segment out of
+            // what it holds behind gaps beyond it, the farthest first; a segment that is
+            // the farthest itself and lies behind a gap is the one to go.
+            let mut freed = 0;
+            while freed < charge {
+                let Some(entry) = self.ooo.last_entry().filter(|entry| *entry.key() >= end) else { break };
+                let (run_start, run) = entry.remove_entry();
+                self.sacks.retain(|(left, _)| *left != run_start);
+                freed += chunks_charge(&run.chunks);
+                self.release_ooo(memory, run);
+            }
+            if start > self.nxt && freed < charge && self.charged + self.ooo_charged + charge > self.reserve {
+                taken.dropped = Some(DropReason::MemoryLimit);
+                taken.out_of_order = self.has_gap();
+                return taken;
+            }
+        }
         // The window the peer was told of is an estimate of how much payload the memory that
         // is left will hold. A segment that arrives while memory is left is taken even if it
         // turns out to need a little more: only a buffer that is full already turns data away.
         let held = self.charged + self.ooo_charged;
-        if held >= self.buffer && held + charge > self.reserve {
-            taken.dropped = Some(DropReason::ReceiveBuffer);
+        let over_buffer = held >= self.buffer && held + charge > self.reserve;
+        let over_limit = memory.pressure() == Pressure::Full && held + charge > self.reserve;
+        if over_buffer || over_limit {
+            taken.dropped = Some(if over_buffer { DropReason::ReceiveBuffer } else { DropReason::MemoryLimit });
             taken.out_of_order = self.has_gap();
             return taken;
         }
@@ -576,7 +599,7 @@ mod tests {
     }
 
     fn receiver() -> (Receiver, Memory) {
-        (Receiver::new(1000, 1 << 20, 7, 4096), Memory::default())
+        (Receiver::new(1000, 1 << 20, 7, 4096), Memory::new(1 << 30))
     }
 
     fn read_all(receiver: &mut Receiver, memory: &Memory) -> Vec<u8> {
@@ -648,7 +671,7 @@ mod tests {
 
     #[test]
     fn data_beyond_the_window_is_left_out() {
-        let (mut receiver, memory) = (Receiver::new(0, 1024, 0, 256), Memory::default());
+        let (mut receiver, memory) = (Receiver::new(0, 1024, 0, 256), Memory::new(1 << 30));
         // Half of what is counted is taken as payload at first: a window of 512 bytes.
         assert_eq!((receiver.window(), receiver.limit()), (512, 513));
         let taken = receiver.insert(&memory, 513, chunk(b"x"));
@@ -661,7 +684,7 @@ mod tests {
 
     #[test]
     fn a_full_buffer_gives_up_what_waits_behind_gaps_first() {
-        let memory = Memory::default();
+        let memory = Memory::new(1 << 30);
         let mut receiver = Receiver::new(0, 3000, 0, 0);
         receiver.edge = 100_000;
         let block = |byte: u8| Chunks::from_iter([Chunk::plain(Bytes::from(vec![byte; 1000]))]);
@@ -687,7 +710,7 @@ mod tests {
 
     #[test]
     fn payload_in_wasteful_memory_is_copied_when_the_buffer_runs_out() {
-        let (memory, pool) = (Memory::default(), Pool::new());
+        let (memory, pool) = (Memory::new(1 << 30), Pool::new());
         let mut receiver = Receiver::new(0, 70_000, 0, 0);
         receiver.edge = 1 << 20;
         // A frame of 3000 bytes that keeps 64 KiB, as a device hands them over.
@@ -719,7 +742,7 @@ mod tests {
 
     #[test]
     fn payload_that_nearly_fills_its_memory_is_copied_last() {
-        let (memory, pool) = (Memory::default(), Pool::new());
+        let (memory, pool) = (Memory::new(1 << 30), Pool::new());
         let mut receiver = Receiver::new(0, 121_000, 0, 0);
         receiver.edge = 1 << 20;
         // Segments of 60,000 bytes that keep 65,664 each: two of them are 120,000 bytes of
@@ -733,6 +756,18 @@ mod tests {
         assert_eq!((receiver.charged, memory.used()), (120_000, 120_000));
         let data = read_all(&mut receiver, &memory);
         assert!(data[..60_000].iter().all(|byte| *byte == 1) && data[60_000..].iter().all(|byte| *byte == 2));
+    }
+
+    #[test]
+    fn the_stack_at_its_limit_leaves_a_connection_its_reserve() {
+        let memory = Memory::new(10_000);
+        memory.charge(10_000);
+        let mut receiver = Receiver::new(0, 1 << 20, 0, 2000);
+        let block = || Chunks::from_iter([Chunk::plain(Bytes::from(vec![0u8; 1500]))]);
+        assert_eq!(receiver.insert(&memory, 1, block()).dropped, None);
+        assert_eq!(receiver.insert(&memory, 1501, block()).dropped, Some(DropReason::MemoryLimit));
+        memory.release(10_000);
+        assert_eq!(receiver.insert(&memory, 1501, block()).dropped, None);
     }
 
     #[test]
@@ -770,7 +805,7 @@ mod tests {
             closing in any::<bool>(),
         ) {
             let stream: Vec<u8> = (0..700usize).map(|index| (index * 7 + index / 256) as u8).collect();
-            let memory = Memory::default();
+            let memory = Memory::new(1 << 30);
             let mut receiver = Receiver::new(77, 1 << 20, 0, 0);
             receiver.edge = 701;
             let mut have = vec![false; 700];

@@ -427,7 +427,7 @@ fn text(context: &mut Context<'_>, conn: &mut Tcb, start: i64, seg: Segment) {
                 match taken.dropped {
                     // What the buffer could not take is not acknowledged: the peer sends it
                     // again when there is room.
-                    Some(DropReason::ReceiveBuffer) => context.dropped(DropReason::ReceiveBuffer),
+                    Some(reason @ (DropReason::ReceiveBuffer | DropReason::MemoryLimit)) => context.dropped(reason),
                     Some(reason) => {
                         context.dropped(reason);
                         conn.ack.needed = true;

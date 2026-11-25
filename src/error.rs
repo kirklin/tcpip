@@ -20,6 +20,8 @@ pub enum Error {
     AddressNotAvailable,
     /// The connection or socket is closed.
     Closed,
+    /// The memory limit of the stack is reached.
+    MemoryLimit,
     /// The call would have to wait: what a `try_` method says in place of waiting.
     WouldBlock,
     /// The message is longer than what can be sent.
@@ -40,6 +42,7 @@ impl fmt::Display for Error {
             Error::AddressInUse => "the address is in use",
             Error::AddressNotAvailable => "the address is not available",
             Error::Closed => "the connection is closed",
+            Error::MemoryLimit => "the memory limit of the stack is reached",
             Error::WouldBlock => "the call would have to wait",
             Error::MessageTooLong => "the message is too long",
             Error::InvalidInput => "an argument has a value the call cannot work with",
@@ -61,6 +64,7 @@ impl From<Error> for std::io::Error {
             Error::AddressInUse => ErrorKind::AddrInUse,
             Error::AddressNotAvailable => ErrorKind::AddrNotAvailable,
             Error::Closed => ErrorKind::NotConnected,
+            Error::MemoryLimit => ErrorKind::OutOfMemory,
             Error::WouldBlock => ErrorKind::WouldBlock,
             Error::MessageTooLong | Error::InvalidInput => ErrorKind::InvalidInput,
             Error::LimitReached => ErrorKind::QuotaExceeded,

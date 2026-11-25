@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::buffer::Chunk;
+use crate::buffer::{Chunk, Pressure};
 use crate::error::{Error, Result};
 use crate::ip::{self, Context};
 use crate::stack::{Inner, Stack};
@@ -228,8 +228,10 @@ impl TcpStream {
     /// The next piece of data, cut to `max` bytes; what is cut off stays for the next call.
     pub(crate) fn receive(&self, waker: Option<&Waker>, max: usize) -> Result<Option<Option<Bytes>>> {
         self.with(|context, conn| {
-            // The buffer follows what the application takes.
-            conn.rcv.tune(context.now, conn.snd.rtt.smoothed(), u64::from(conn.snd.mss), u64::from(conn.options.receive_buffer.1));
+            // The buffer follows what the application takes, while the stack has memory to
+            // spare.
+            let grow = context.inner.memory.pressure() == Pressure::Low;
+            conn.rcv.tune(context.now, conn.snd.rtt.smoothed(), u64::from(conn.snd.mss), u64::from(conn.options.receive_buffer.1), grow);
             if let Some(mut chunk) = conn.rcv.read(&context.inner.memory) {
                 if chunk.len() > max {
                     let head = chunk.split_to(max);
@@ -281,7 +283,7 @@ impl TcpStream {
 
     fn write(&self, bytes: &mut Bytes, waker: Option<&Waker>) -> Result<usize> {
         self.with(|context, conn| {
-            let room = match room(conn, waker) {
+            let room = match room(context, conn, waker) {
                 Ok(room) => room,
                 Err(error) => return (Err(error), false),
             };
@@ -298,7 +300,7 @@ impl TcpStream {
     /// does.
     #[cfg(feature = "tokio")]
     pub(crate) fn send_room(&self, waker: Option<&Waker>) -> Result<u64> {
-        self.with(|_, conn| (room(conn, waker), false))?
+        self.with(|context, conn| (room(context, conn, waker), false))?
     }
 
     /// Appends pieces of data to what the connection has to send, as many as its send buffer
@@ -306,7 +308,7 @@ impl TcpStream {
     #[cfg(feature = "tokio")]
     pub(crate) fn push(&self, chunks: Vec<Chunk>) -> Result<usize> {
         self.with(|context, conn| {
-            let mut room = match room(conn, None) {
+            let mut room = match room(context, conn, None) {
                 Ok(room) => room,
                 Err(error) => return (Err(error), false),
             };
@@ -434,12 +436,17 @@ impl TcpStream {
 
 /// How many bytes the send buffer of a connection takes now, or why the connection takes none
 /// any more. When it takes none for the time being, `waker` is parked.
-fn room(conn: &mut Tcb, waker: Option<&Waker>) -> Result<u64> {
+fn room(context: &Context<'_>, conn: &mut Tcb, waker: Option<&Waker>) -> Result<u64> {
     if let Some(error) = conn.error {
         return Err(error);
     }
     let room = if conn.can_send() {
-        conn.send_room()
+        // What the stack has left below its limit, and at the limit what the connection has
+        // reserved, whichever is more; never more than the send buffer.
+        let memory = &context.inner.memory;
+        let left = memory.limit().saturating_sub(memory.used());
+        let reserved = (2 * u64::from(conn.snd.mss)).saturating_sub(conn.snd.queue.charged());
+        conn.send_room().min(left.max(reserved))
     } else if matches!(conn.state, State::SynSent | State::SynReceived) {
         0
     } else {

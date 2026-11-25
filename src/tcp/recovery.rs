@@ -12,6 +12,7 @@ use super::conn::Tcb;
 use super::input::Segment;
 use super::send::{Dropped, Sent, Tally};
 use super::seq::{before, widen};
+use crate::buffer::Pressure;
 use crate::ip::Context;
 use crate::time::Instant;
 use crate::wire::tcp::Flags;
@@ -578,7 +579,7 @@ pub(crate) fn on_ack(context: &mut Context<'_>, conn: &mut Tcb, ack: u64, seg: &
     conn.snd.pipe_ack.on_ack(now, tally.acked, una, nxt, conn.snd.rtt.smoothed());
     let view = conn.view(flight);
     conn.snd.cc.on_ack(now, &sample, &view);
-    if advanced {
+    if advanced && context.inner.memory.pressure() == Pressure::Low {
         // The send buffer holds two windows: one that is on its way and one to follow it.
         let wanted = 2 * u64::from(conn.snd.cc.window());
         conn.snd.buffer = conn.snd.buffer.max(wanted.min(u64::from(conn.options.send_buffer.1)));
