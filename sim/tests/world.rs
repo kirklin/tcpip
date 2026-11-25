@@ -215,11 +215,11 @@ fn a_narrow_link_with_a_short_queue() {
     assert!(outcome.took > Duration::from_secs(4), "{:?}", outcome.took);
 }
 
-/// The two congestion controls, with buffers large enough that the congestion window is
+/// The three congestion controls, with buffers large enough that the congestion window is
 /// what holds a sender back.
-fn algorithms() -> [(&'static str, TcpOptions); 2] {
+fn algorithms() -> [(&'static str, TcpOptions); 3] {
     let options = |congestion: Algorithm| TcpOptions { congestion, send_buffer: (1 << 20, 4 << 20), receive_buffer: (1 << 20, 6 << 20), ..TcpOptions::default() };
-    [("reno", options(Algorithm::Reno)), ("cubic", options(Algorithm::Cubic))]
+    [("reno", options(Algorithm::Reno)), ("cubic", options(Algorithm::Cubic)), ("bbr", options(Algorithm::Bbr))]
 }
 
 #[test]
@@ -268,6 +268,21 @@ fn a_narrow_link_is_filled() {
 }
 
 #[test]
+fn a_link_that_loses_at_random_does_not_starve_a_sender_that_measures_its_rate() {
+    // One packet in fifty is lost by chance on a link of eight megabits a second. A sender
+    // that halves its window at every loss gets a fraction of the link; one that goes by
+    // the rate at which its data arrives fills it.
+    let link = Link { loss: 20_000, rate: Some(1_000_000), queue: 40_000, ..Link::with_delay(ms(20)) };
+    let took = |index: usize| {
+        let (_, options) = algorithms().into_iter().nth(index).unwrap();
+        transfer_with(14, link.clone(), Link::with_delay(ms(20)), 4 << 20, 1 << 10, Duration::from_secs(3600), options).took
+    };
+    let (reno, bbr) = (took(0), took(2));
+    assert!(bbr < Duration::from_secs(8), "bbr took {bbr:?}");
+    assert!(bbr * 2 < reno, "bbr took {bbr:?}, reno {reno:?}");
+}
+
+#[test]
 fn whatever_a_link_does_every_algorithm_gets_the_data_through() {
     // Links drawn at random: delay, rate, queue, loss, bursts, reordering, duplicates.
     let mut choose = tcpip::random::Numbers::new([0x77; 32]);
@@ -286,7 +301,7 @@ fn whatever_a_link_does_every_algorithm_gets_the_data_through() {
             duplicate: pick(20_000) as u32,
             ..Link::default()
         };
-        let (name, options) = algorithms().into_iter().nth(round as usize % 2).unwrap();
+        let (name, options) = algorithms().into_iter().nth(round as usize % 3).unwrap();
         let outcome = transfer_with(100 + round, link.clone(), link.clone(), 200 << 10, 100 << 10, Duration::from_secs(7200), options);
         assert!(outcome.took < Duration::from_secs(3600), "{name} over {link:?} took {:?}", outcome.took);
     }

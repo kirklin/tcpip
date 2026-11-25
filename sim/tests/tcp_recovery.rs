@@ -595,7 +595,7 @@ impl Congestion for Fixed {
 #[test]
 fn may_18_the_congestion_control_can_be_chosen() {
     assert_eq!(Flow::new(true, false, TcpOptions::default()).stream.info().congestion, "cubic");
-    for (algorithm, name) in [(Algorithm::Reno, "reno"), (Algorithm::Cubic, "cubic")] {
+    for (algorithm, name) in [(Algorithm::Reno, "reno"), (Algorithm::Cubic, "cubic"), (Algorithm::Bbr, "bbr")] {
         let mut flow = Flow::new(true, false, TcpOptions { congestion: algorithm, pacing: false, ..TcpOptions::default() });
         assert_eq!(flow.stream.info().congestion, name);
         // Each of them starts with the same window and lets data flow.
@@ -647,6 +647,31 @@ fn cubic_takes_three_tenths_off_its_window_and_a_timeout_sets_it_back_to_one_seg
     // same data leave the threshold where it is.
     assert!(info.timeouts >= 1 && (4900..5040).contains(&info.slow_start_threshold), "{info:?}");
     assert!(info.bytes_retransmitted >= 2000 && info.congestion_window <= 2000, "{info:?}");
+}
+
+#[test]
+fn bbr_sets_the_pace_and_the_window_from_what_is_delivered() {
+    let mut flow = Flow::new(true, false, TcpOptions { congestion: Algorithm::Bbr, ..TcpOptions::default() });
+    // Before any data has been delivered: the initial window in a round trip, at the gain
+    // of startup, 2.77.
+    let start = flow.stream.info().pacing_rate.unwrap();
+    assert!((276_000..=278_000).contains(&start), "{start}");
+    flow.write(16);
+    assert_eq!(flow.sent_numbers().len(), 10);
+    // The first window is acknowledged, a segment every millisecond.
+    for acked in 1..=10 {
+        flow.at(100 + u64::from(acked));
+        flow.ack(acked, &[]);
+    }
+    let info = flow.stream.info();
+    // Ten segments in the 110 ms since they were sent: the rate of the path as far as it is
+    // known. In startup the pace does not come down to it.
+    let rate = info.delivery_rate.unwrap();
+    assert!((85_000..=100_000).contains(&rate), "{rate}");
+    assert_eq!(info.pacing_rate, Some(start));
+    // The window has grown by what was delivered, and there is no threshold to it.
+    assert_eq!((info.congestion_window, info.slow_start_threshold), (20_000, u32::MAX));
+    assert_eq!(flow.sent_until(200).len(), 6, "the rest of what was written went out, paced");
 }
 
 // Pacing.

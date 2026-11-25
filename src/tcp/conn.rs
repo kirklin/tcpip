@@ -338,7 +338,7 @@ impl Tcb {
                 backoff: 0,
                 retries: 0,
                 stalled_since: None,
-                cc: options.congestion.build(mss),
+                cc: options.congestion.build(mss, u64::from(iss)),
                 buffer: u64::from(options.send_buffer.0),
                 mss,
                 dupacks: 0,

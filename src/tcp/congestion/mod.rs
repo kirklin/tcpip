@@ -1,5 +1,6 @@
 //! Congestion control: how much a connection may have in flight, and how fast it may send.
 
+mod bbr;
 mod cubic;
 mod prr;
 mod reno;
@@ -7,6 +8,7 @@ mod reno;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use bbr::Bbr;
 pub use cubic::Cubic;
 pub use prr::Prr;
 pub use reno::Reno;
@@ -182,6 +184,8 @@ pub enum Algorithm {
     /// CUBIC (RFC 9438), leaving slow start by HyStart++ (RFC 9406).
     #[default]
     Cubic,
+    /// BBR (draft-ietf-ccwg-bbr).
+    Bbr,
     /// An algorithm of the application's own.
     Other(Build),
 }
@@ -191,17 +195,20 @@ impl std::fmt::Debug for Algorithm {
         f.write_str(match self {
             Algorithm::Reno => "Reno",
             Algorithm::Cubic => "Cubic",
+            Algorithm::Bbr => "Bbr",
             Algorithm::Other(_) => "Other",
         })
     }
 }
 
 impl Algorithm {
-    /// A controller for a connection with packets of `mss` bytes.
-    pub fn build(&self, mss: u32) -> Box<dyn Congestion> {
+    /// A controller for a connection with packets of `mss` bytes. Whatever the controller
+    /// chooses at random, it derives from `seed`.
+    pub fn build(&self, mss: u32, seed: u64) -> Box<dyn Congestion> {
         match self {
             Algorithm::Reno => Box::new(Reno::new(mss)),
             Algorithm::Cubic => Box::new(Cubic::new(mss)),
+            Algorithm::Bbr => Box::new(Bbr::new(mss, seed)),
             Algorithm::Other(build) => build(mss),
         }
     }

@@ -60,7 +60,7 @@ pub(crate) fn negotiate(context: &Context<'_>, conn: &mut Tcb, options: &Options
     conn.sack = options.sack_permitted;
     conn.ts = options.timestamp.map(|(value, _)| Timestamps { recent: value, recent_at: context.now });
     conn.update_mss();
-    conn.snd.cc = conn.options.congestion.build(conn.snd.mss);
+    conn.snd.cc = conn.options.congestion.build(conn.snd.mss, u64::from(conn.snd.iss));
     conn.rcv.reserve = 2 * u64::from(conn.snd.mss);
     // The window of a SYN is not scaled: what it told the peer is at most 65,535 bytes.
     conn.rcv.edge = conn.rcv.nxt + conn.rcv.window().min(65_535);
