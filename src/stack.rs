@@ -1,0 +1,521 @@
+//! The stack: its configuration, which is replaced whole whenever it changes, and the state
+//! that everything else hangs on.
+
+use std::hash::BuildHasher;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, PoisonError};
+
+use hashbrown::HashMap;
+
+use crate::address::Prefix;
+use crate::buffer::{Memory, Pool};
+use crate::error::{Error, Result};
+use crate::ip;
+use crate::ip::route::{Hop, Routes};
+use crate::port::{Port, PortState};
+use crate::random::{Key, Keys, Numbers};
+use crate::stats::{Counters, Stats, Traffic};
+use crate::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use crate::sync::{Mutex, RwLock};
+use crate::time::Instant;
+
+/// The interface that packets between local addresses pass through.
+pub(crate) const LOOPBACK: u32 = 0;
+
+/// What a device does for the stack.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Offload {
+    /// The device completes transport checksums that are handed to it partially done.
+    pub checksum: bool,
+}
+
+/// What an interface is attached to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// Nothing: packets between local addresses.
+    Loopback,
+    /// A device of IP packets.
+    Ip,
+}
+
+/// How an interface is set up: what [`Stack::add_interface`] takes.
+#[derive(Clone, Debug)]
+pub struct InterfaceBuilder {
+    kind: Kind,
+    mtu: usize,
+    ports: usize,
+    offload: Offload,
+    any_address: bool,
+}
+
+impl InterfaceBuilder {
+    /// The largest IP packet the interface carries; 1500 unless set.
+    pub fn mtu(mut self, mtu: usize) -> InterfaceBuilder {
+        self.mtu = mtu;
+        self
+    }
+
+    /// How many packet queues the device has; one unless set. Each gets a [`Port`].
+    pub fn ports(mut self, ports: usize) -> InterfaceBuilder {
+        self.ports = ports;
+        self
+    }
+
+    /// What the device does for the stack.
+    pub fn offload(mut self, offload: Offload) -> InterfaceBuilder {
+        self.offload = offload;
+        self
+    }
+
+    /// Whether every destination address counts as local on this interface, so that the stack
+    /// takes whatever arrives on it.
+    pub fn any_address(mut self, any_address: bool) -> InterfaceBuilder {
+        self.any_address = any_address;
+        self
+    }
+}
+
+/// An interface as the configuration holds it.
+#[derive(Clone, Debug)]
+pub(crate) struct Iface {
+    pub id: u32,
+    pub kind: Kind,
+    pub mtu: usize,
+    pub offload: Offload,
+    pub any_address: bool,
+    /// The addresses that are the interface's.
+    pub addresses: Vec<Prefix>,
+    pub state: Arc<IfaceState>,
+}
+
+impl Iface {
+    /// Whether this is the loopback interface.
+    pub fn is_loopback(&self) -> bool {
+        self.kind == Kind::Loopback
+    }
+}
+
+/// What lives as long as an interface does, whatever happens to its configuration.
+#[derive(Debug)]
+pub(crate) struct IfaceState {
+    pub ports: Box<[PortState]>,
+    pub counters: Counters,
+}
+
+/// One state of the configuration. It is never changed: a change makes the next one.
+#[derive(Clone)]
+pub(crate) struct Config {
+    /// Counts the configurations of the stack; whoever caches something that follows from one
+    /// compares it.
+    pub version: u64,
+    /// The interfaces by their numbers; removed ones leave a gap.
+    pub interfaces: Vec<Option<Arc<Iface>>>,
+    /// The routes that were added, in the order they were added.
+    explicit: Vec<(Prefix, Hop)>,
+    /// The routes that were added, and those that follow from the addresses of interfaces.
+    pub routes: Routes,
+    /// The local addresses and the interface each one belongs to.
+    pub local: HashMap<IpAddr, u32, Key>,
+    /// The broadcast addresses of the IPv4 prefixes of interfaces.
+    pub broadcasts: Vec<(Ipv4Addr, u32)>,
+}
+
+impl Config {
+    fn new(keys: &Keys) -> Config {
+        let state = Arc::new(IfaceState { ports: Box::new([]), counters: Counters::default() });
+        let loopback = Iface {
+            id: LOOPBACK,
+            kind: Kind::Loopback,
+            mtu: 65_535,
+            offload: Offload { checksum: true },
+            any_address: false,
+            addresses: vec![Prefix::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8).expect("eight bits fit"), Prefix::host(IpAddr::V6(Ipv6Addr::LOCALHOST))],
+            state,
+        };
+        let mut config =
+            Config { version: 0, interfaces: vec![Some(Arc::new(loopback))], explicit: Vec::new(), routes: Routes::default(), local: HashMap::with_hasher(keys.tables), broadcasts: Vec::new() };
+        config.derive();
+        config
+    }
+
+    /// Works out what follows from the interfaces and the routes that were added.
+    fn derive(&mut self) {
+        let mut routes = Routes::default();
+        self.local.clear();
+        self.broadcasts.clear();
+        // The routes that were added have the last word about a prefix.
+        for iface in self.interfaces.iter().flatten() {
+            for prefix in &iface.addresses {
+                routes.insert(prefix.network(), Hop { interface: iface.id, gateway: None });
+                self.local.insert(prefix.addr(), iface.id);
+                if let Some(broadcast) = prefix.broadcast() {
+                    self.broadcasts.push((broadcast, iface.id));
+                }
+            }
+        }
+        for (prefix, hop) in &self.explicit {
+            routes.insert(prefix.network(), *hop);
+        }
+        self.routes = routes;
+    }
+
+    /// The interface with this number.
+    pub fn interface(&self, id: u32) -> Option<&Arc<Iface>> {
+        self.interfaces.get(id as usize).and_then(Option::as_ref)
+    }
+
+    /// The loopback interface.
+    pub fn loopback(&self) -> &Arc<Iface> {
+        self.interface(LOOPBACK).expect("the loopback interface is never removed")
+    }
+
+    /// Whether `addr` is an address of the stack, and of which interface.
+    pub fn local_interface(&self, addr: IpAddr) -> Option<u32> {
+        match addr {
+            IpAddr::V4(v4) if v4.is_loopback() => Some(LOOPBACK),
+            _ => self.local.get(&addr).copied(),
+        }
+    }
+
+    /// Whether `addr` is a broadcast address: the limited one or that of a prefix of an
+    /// interface.
+    pub fn is_broadcast(&self, addr: Ipv4Addr) -> bool {
+        addr.is_broadcast() || self.broadcasts.iter().any(|(broadcast, _)| *broadcast == addr)
+    }
+}
+
+/// How a stack is set up.
+#[derive(Clone)]
+pub struct Builder {
+    seed: [u8; 32],
+}
+
+impl std::fmt::Debug for Builder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Builder").finish_non_exhaustive()
+    }
+}
+
+impl Builder {
+    /// What every random choice of the stack derives from. A stack that faces a network needs a
+    /// seed that nobody else knows; a simulation gives the same seed to get the same run.
+    pub fn seed(mut self, seed: [u8; 32]) -> Builder {
+        self.seed = seed;
+        self
+    }
+
+    /// The stack, at the moment `now`.
+    pub fn build(self, now: Instant) -> Stack {
+        let keys = Keys::new(self.seed);
+        let mut numbers = Numbers::new(self.seed);
+        let identifications = (0..IDENTIFICATIONS).map(|_| AtomicU32::new(numbers.next_u32())).collect();
+        let config = Config::new(&keys);
+        Stack {
+            inner: Arc::new(Inner {
+                pool: Pool::new(),
+                memory: Memory::default(),
+                stats: Stats::default(),
+                now: AtomicU64::new(now.as_nanos()),
+                config: RwLock::new(Arc::new(config)),
+                writer: Mutex::new(()),
+                identifications,
+                keys,
+            }),
+        }
+    }
+}
+
+/// How many counters the identifications of IPv4 packets are spread over.
+const IDENTIFICATIONS: usize = 1024;
+
+/// What a stack consists of.
+pub(crate) struct Inner {
+    pub keys: Keys,
+    pub pool: Pool,
+    pub memory: Memory,
+    pub stats: Stats,
+    /// The latest moment a caller has named.
+    now: AtomicU64,
+    config: RwLock<Arc<Config>>,
+    /// Held by whoever is making the next configuration.
+    writer: Mutex<()>,
+    /// Counters for the identifications of IPv4 packets, chosen by destination.
+    identifications: Box<[AtomicU32]>,
+}
+
+impl Inner {
+    /// The configuration as it is now.
+    pub fn config(&self) -> Arc<Config> {
+        self.config.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Replaces the configuration by what `change` makes of it.
+    fn update<T>(&self, change: impl FnOnce(&mut Config) -> Result<T>) -> Result<T> {
+        let _writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut config = (*self.config()).clone();
+        let result = change(&mut config)?;
+        config.version += 1;
+        config.derive();
+        *self.config.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(config);
+        Ok(result)
+    }
+
+    /// The latest moment a caller has named.
+    pub fn now(&self) -> Instant {
+        Instant::from_nanos(self.now.load(Ordering::Relaxed))
+    }
+
+    /// Takes note of the moment a caller names; time does not go back.
+    pub fn see(&self, now: Instant) -> Instant {
+        Instant::from_nanos(self.now.fetch_max(now.as_nanos(), Ordering::Relaxed).max(now.as_nanos()))
+    }
+
+    /// The next identification for an IPv4 packet from `src` to `dst` that routers may
+    /// fragment: its lower half.
+    pub fn fragment_id(&self, src: IpAddr, dst: IpAddr) -> u32 {
+        let slot = self.keys.fragment.hash_one((src, dst)) as usize % IDENTIFICATIONS;
+        self.identifications[slot].fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+/// An IP stack. A handle: clones are the same stack, and every method takes `&self`.
+#[derive(Clone)]
+pub struct Stack {
+    pub(crate) inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Stack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let config = self.inner.config();
+        f.debug_struct("Stack").field("interfaces", &config.interfaces.iter().flatten().count()).field("routes", &config.routes.len()).finish_non_exhaustive()
+    }
+}
+
+impl Stack {
+    /// A stack with a seed of zeros, to be changed before it is built.
+    pub fn builder() -> Builder {
+        Builder { seed: [0; 32] }
+    }
+
+    /// Adds an interface.
+    pub fn add_interface(&self, builder: InterfaceBuilder) -> Result<Interface> {
+        if builder.ports == 0 || builder.mtu < 68 || builder.mtu > 65_535 {
+            return Err(Error::InvalidInput);
+        }
+        let id = self.inner.update(|config| {
+            let id = config.interfaces.len() as u32;
+            let ports = (0..builder.ports).map(|_| PortState::default()).collect();
+            let state = Arc::new(IfaceState { ports, counters: Counters::default() });
+            config.interfaces.push(Some(Arc::new(Iface {
+                id,
+                kind: builder.kind,
+                mtu: builder.mtu,
+                offload: builder.offload,
+                any_address: builder.any_address,
+                addresses: Vec::new(),
+                state,
+            })));
+            Ok(id)
+        })?;
+        Ok(Interface { stack: self.clone(), id })
+    }
+
+    /// Adds a route for a prefix, in place of the one that was added for it before.
+    pub fn add_route(&self, prefix: Prefix, route: Route) -> Result<()> {
+        if route.gateway.is_some_and(|gateway| gateway.is_ipv4() != prefix.is_ipv4()) {
+            return Err(Error::InvalidInput);
+        }
+        self.inner.update(|config| {
+            if config.interface(route.interface).is_none() {
+                return Err(Error::InvalidInput);
+            }
+            let prefix = prefix.network();
+            config.explicit.retain(|(existing, _)| *existing != prefix);
+            config.explicit.push((prefix, Hop { interface: route.interface, gateway: route.gateway }));
+            Ok(())
+        })
+    }
+
+    /// Removes the route that was added for a prefix.
+    pub fn remove_route(&self, prefix: Prefix) -> Result<()> {
+        self.inner.update(|config| {
+            let prefix = prefix.network();
+            let before = config.explicit.len();
+            config.explicit.retain(|(existing, _)| *existing != prefix);
+            if config.explicit.len() == before { Err(Error::InvalidInput) } else { Ok(()) }
+        })
+    }
+
+    /// The loopback interface, which every stack has: `127.0.0.1/8` and `::1`.
+    pub fn loopback(&self) -> Interface {
+        Interface { stack: self.clone(), id: LOOPBACK }
+    }
+
+    /// The latest moment a caller has named.
+    pub fn now(&self) -> Instant {
+        self.inner.now()
+    }
+
+    /// Whether `other` is a handle of this same stack.
+    pub fn same(&self, other: &Stack) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// The counters of the stack.
+    pub fn stats(&self) -> &Stats {
+        &self.inner.stats
+    }
+
+    /// How many bytes the queues of the stack hold.
+    pub fn memory_used(&self) -> u64 {
+        self.inner.memory.used()
+    }
+
+    /// Where a packet to `dst` would go: the interface, the next hop and the source address.
+    pub fn route(&self, dst: IpAddr) -> Result<(Interface, IpAddr, IpAddr)> {
+        let config = self.inner.config();
+        let path = ip::route(&config, dst, None, None)?;
+        Ok((Interface { stack: self.clone(), id: path.interface.id }, path.next_hop, path.src))
+    }
+}
+
+/// Replaces the interface `id` by what `change` makes of it.
+fn change_interface(inner: &Inner, id: u32, change: impl FnOnce(&mut Iface) -> Result<()>) -> Result<()> {
+    inner.update(|config| {
+        let slot = config.interfaces.get_mut(id as usize).and_then(Option::as_mut).ok_or(Error::Closed)?;
+        let mut iface = (**slot).clone();
+        change(&mut iface)?;
+        *slot = Arc::new(iface);
+        Ok(())
+    })
+}
+
+/// Gives the interface `id` an address.
+pub(crate) fn add_address(inner: &Inner, id: u32, address: Prefix) -> Result<()> {
+    let addr = address.addr();
+    if addr.is_unspecified() || addr.is_multicast() || address.broadcast().is_some_and(|broadcast| IpAddr::V4(broadcast) == addr) {
+        return Err(Error::AddressNotAvailable);
+    }
+    if inner.config().local.contains_key(&addr) {
+        return Err(Error::AddressInUse);
+    }
+    change_interface(inner, id, |iface| {
+        iface.addresses.push(address);
+        Ok(())
+    })
+}
+
+/// Takes an address from the interface `id`.
+pub(crate) fn remove_address(inner: &Inner, id: u32, addr: IpAddr) -> Result<()> {
+    change_interface(inner, id, |iface| {
+        let before = iface.addresses.len();
+        iface.addresses.retain(|prefix| prefix.addr() != addr);
+        if iface.addresses.len() == before { Err(Error::AddressNotAvailable) } else { Ok(()) }
+    })
+}
+
+/// An interface of a stack.
+#[derive(Clone, Debug)]
+pub struct Interface {
+    stack: Stack,
+    id: u32,
+}
+
+impl Interface {
+    /// The set-up of an interface over a device of IP packets, such as a TUN device.
+    pub fn ip() -> InterfaceBuilder {
+        InterfaceBuilder {
+            kind: Kind::Ip,
+            mtu: 1500,
+            ports: 1,
+            offload: Offload::default(),
+            any_address: false,
+        }
+    }
+
+    /// The number of the interface in its stack.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    fn iface(&self) -> Result<Arc<Iface>> {
+        self.stack.inner.config().interface(self.id).cloned().ok_or(Error::Closed)
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Iface) -> Result<()>) -> Result<()> {
+        change_interface(&self.stack.inner, self.id, change)
+    }
+
+    /// Gives the interface an address. The prefix of the address is on the link: the stack
+    /// routes it to this interface.
+    pub fn add_address(&self, address: Prefix) -> Result<()> {
+        add_address(&self.stack.inner, self.id, address)
+    }
+
+    /// Takes an address from the interface.
+    pub fn remove_address(&self, addr: IpAddr) -> Result<()> {
+        remove_address(&self.stack.inner, self.id, addr)
+    }
+
+    /// The addresses of the interface that are in use.
+    pub fn addresses(&self) -> Vec<Prefix> {
+        self.iface().map(|iface| iface.addresses.clone()).unwrap_or_default()
+    }
+
+    /// The largest IP packet the interface carries.
+    pub fn mtu(&self) -> usize {
+        self.iface().map_or(0, |iface| iface.mtu)
+    }
+
+    /// Sets the largest IP packet the interface carries.
+    pub fn set_mtu(&self, mtu: usize) -> Result<()> {
+        if !(68..=65_535).contains(&mtu) {
+            return Err(Error::InvalidInput);
+        }
+        self.change(|iface| {
+            iface.mtu = mtu;
+            Ok(())
+        })
+    }
+
+    /// How many ports the interface has.
+    pub fn ports(&self) -> usize {
+        self.iface().map_or(0, |iface| iface.state.ports.len())
+    }
+
+    /// The port with this index: the input and output of one packet queue of the device.
+    ///
+    /// # Panics
+    ///
+    /// When the interface has no port of this index.
+    pub fn port(&self, index: usize) -> Port {
+        let iface = self.iface().expect("the interface is part of its stack");
+        assert!(index < iface.state.ports.len(), "an interface of {} ports has no port {index}", iface.state.ports.len());
+        Port::new(self.stack.clone(), iface.state.clone(), self.id, index)
+    }
+
+    /// What the interface has received and sent so far.
+    pub fn traffic(&self) -> Traffic {
+        self.iface().map(|iface| iface.state.counters.get()).unwrap_or_default()
+    }
+}
+
+/// Where the packets for a prefix go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Route {
+    interface: u32,
+    gateway: Option<IpAddr>,
+}
+
+impl Route {
+    /// Out through `interface`, to destinations that are on its link.
+    pub fn through(interface: &Interface) -> Route {
+        Route { interface: interface.id, gateway: None }
+    }
+
+    /// The same route with a router on the link that the packets are handed to.
+    pub fn via(mut self, gateway: IpAddr) -> Route {
+        self.gateway = Some(gateway);
+        self
+    }
+}

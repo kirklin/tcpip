@@ -1,4 +1,5 @@
 [workspace]
+members = ["sim"]
 
 [package]
 name = "tcpip"
@@ -6,10 +7,11 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 publish = false
-description = "What an IP stack in user space is built on: headers, buffers, time, and random numbers that follow from a seed"
+description = "IP and ICMP over IPv4 and IPv6 in user space: IP packets come in from devices, and what the stack answers goes back out to them"
 
 [dependencies]
 bytes = "1.12"
+hashbrown = "0.17"
 rand_chacha = "0.10"
 siphasher = "1"
 smallvec = "1.15"

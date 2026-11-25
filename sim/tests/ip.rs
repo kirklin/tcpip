@@ -1,0 +1,353 @@
+//! The IP layer and ICMP, packet by packet.
+
+use std::net::IpAddr;
+
+use bytes::Bytes;
+use tcpip::wire::{icmpv4, icmpv6, protocol};
+use tcpip::{DropReason, Error, Interface, Offload, Received, Route};
+use tcpip_sim::Script;
+use tcpip_sim::packet::{Ip, Transport, echo_request, icmpv4 as build_icmpv4, icmpv6 as build_icmpv6};
+use xtun_wire::Checksum;
+
+fn drops(script: &Script, reason: DropReason) -> u64 {
+    script.stack.stats().dropped(reason)
+}
+
+#[test]
+fn an_echo_request_is_answered_with_its_data() {
+    for (peer, local) in [(Script::peer_v4(), Script::local_v4()), (Script::peer_v6(), Script::local_v6())] {
+        let mut script = Script::new();
+        script.inject(&echo_request(peer, local, 0x1234, 7, b"the data of the request"));
+        let reply = script.expect();
+        assert_eq!((reply.src, reply.dst, reply.hop_limit), (local, peer, 64));
+        match reply.transport {
+            Transport::Icmpv4(message, data) => {
+                assert_eq!(message, icmpv4::Message::EchoReply { id: 0x1234, seq: 7 });
+                assert_eq!(data, b"the data of the request");
+            }
+            Transport::Icmpv6(message, data) => {
+                assert_eq!(message, icmpv6::Message::EchoReply { id: 0x1234, seq: 7 });
+                assert_eq!(data, b"the data of the request");
+            }
+            other => panic!("{other:?}"),
+        }
+        script.expect_nothing();
+        assert_eq!(script.stack.stats().dropped_total(), 0);
+        assert_eq!(script.stack.memory_used(), 0, "what was sent is no longer counted");
+        let traffic = script.interface.traffic();
+        assert_eq!((traffic.rx_packets, traffic.tx_packets), (1, 1));
+        assert_eq!(traffic.rx_bytes, traffic.tx_bytes);
+    }
+}
+
+#[test]
+fn a_frame_that_was_handed_over_is_answered_from_its_own_memory() {
+    let script = Script::new();
+    let data = vec![0xa5u8; 1200];
+    let request = Bytes::from(echo_request(Script::peer_v4(), Script::local_v4(), 1, 1, &data));
+    let (start, end) = (request.as_ptr() as usize, request.as_ptr() as usize + request.len());
+    script.port.input(script.now(), [Received::owned(request)]);
+    let mut seen = Vec::new();
+    script.port.output(script.now(), &mut |packets| {
+        for packet in packets {
+            assert_eq!(packet.body.len(), 1);
+            let at = packet.body[0].as_ptr() as usize;
+            assert!(start <= at && at + packet.body[0].len() <= end, "the data of the reply lies in the memory of the request");
+            seen.push(packet.body[0].len());
+        }
+    });
+    assert_eq!(seen, [1200]);
+}
+
+#[test]
+fn a_frame_that_was_lent_is_answered_from_a_copy() {
+    let mut script = Script::new();
+    script.interface.set_mtu(9000).unwrap();
+    script.inject(&echo_request(Script::peer_v4(), Script::local_v4(), 1, 1, &[7u8; 3000]));
+    let sent = script.next_sent().unwrap().1;
+    assert_eq!(sent.pieces, 2, "3000 bytes fill a block of 2 KiB and part of another");
+    let Transport::Icmpv4(_, data) = sent.parse().transport else { panic!() };
+    assert_eq!(data, [7u8; 3000]);
+}
+
+#[test]
+fn wrong_checksums_are_dropped() {
+    let mut script = Script::new();
+    let mut request = echo_request(Script::peer_v4(), Script::local_v4(), 1, 1, b"data");
+    request[8] ^= 1;
+    script.inject(&request);
+    assert_eq!(drops(&script, DropReason::IpChecksum), 1);
+    let mut request = echo_request(Script::peer_v4(), Script::local_v4(), 1, 1, b"data");
+    *request.last_mut().unwrap() ^= 1;
+    script.inject(&request);
+    assert_eq!(drops(&script, DropReason::TransportChecksum), 1);
+    let mut request = echo_request(Script::peer_v6(), Script::local_v6(), 1, 1, b"data");
+    *request.last_mut().unwrap() ^= 1;
+    script.inject(&request);
+    assert_eq!(drops(&script, DropReason::TransportChecksum), 2);
+    script.expect_nothing();
+    // A device that has checked the checksum is believed.
+    script.inject_all([Received { checksum: Checksum::Valid, ..Received::borrowed(&request) }]);
+    assert!(matches!(script.expect().transport, Transport::Icmpv6(icmpv6::Message::EchoReply { .. }, _)));
+}
+
+#[test]
+fn packets_that_cannot_be_are_dropped() {
+    let mut script = Script::new();
+    let request = echo_request(Script::peer_v4(), Script::local_v4(), 1, 1, b"data");
+    script.inject(&[]);
+    script.inject(&[0x55; 40]);
+    script.inject(&request[..19]);
+    script.inject(&request[..request.len() - 1]);
+    let request6 = echo_request(Script::peer_v6(), Script::local_v6(), 1, 1, b"data");
+    script.inject(&request6[..39]);
+    script.inject(&request6[..request6.len() - 1]);
+    assert_eq!(drops(&script, DropReason::IpHeader), 6);
+    // The ICMP header itself cut short.
+    script.inject(&Ip::new(Script::peer_v4(), Script::local_v4(), protocol::ICMP).build(&[8, 0, 0]));
+    script.inject(&Ip::new(Script::peer_v6(), Script::local_v6(), protocol::ICMPV6).build(&[128, 0, 0]));
+    assert_eq!(drops(&script, DropReason::TransportHeader), 2);
+    script.expect_nothing();
+}
+
+#[test]
+fn bytes_behind_a_packet_are_ignored() {
+    let mut script = Script::new();
+    let mut request = echo_request(Script::peer_v4(), Script::local_v4(), 1, 1, b"data");
+    request.extend_from_slice(&[0xee; 6]);
+    script.inject(&request);
+    let Transport::Icmpv4(_, data) = script.expect().transport else { panic!() };
+    assert_eq!(data, b"data");
+}
+
+#[test]
+fn sources_that_cannot_be_are_dropped() {
+    let mut script = Script::new();
+    for src in ["255.255.255.255", "224.0.0.1", "127.0.0.1", "ff02::1", "::1"] {
+        let src: IpAddr = src.parse().unwrap();
+        let dst = if src.is_ipv4() { Script::local_v4() } else { Script::local_v6() };
+        script.inject(&echo_request(src, dst, 1, 1, b""));
+    }
+    assert_eq!(drops(&script, DropReason::IpSource), 5);
+    let mut routed = Ip::new(Script::peer_v4(), Script::local_v4(), protocol::ICMP);
+    routed.options = vec![131, 7, 4, 10, 0, 0, 9, 0];
+    script.inject(&build_icmpv4(&routed, icmpv4::Message::EchoRequest { id: 1, seq: 1 }, b""));
+    assert_eq!(drops(&script, DropReason::SourceRoute), 1);
+    script.expect_nothing();
+}
+
+#[test]
+fn packets_for_other_hosts_are_dropped_unless_the_interface_takes_all() {
+    let mut script = Script::new();
+    script.inject(&echo_request(Script::peer_v4(), "10.0.0.9".parse().unwrap(), 1, 1, b""));
+    script.inject(&echo_request(Script::peer_v6(), "fd00::9".parse().unwrap(), 1, 1, b""));
+    assert_eq!(drops(&script, DropReason::NotLocal), 2);
+    script.expect_nothing();
+
+    let mut script = Script::with(Interface::ip().any_address(true));
+    script.inject(&echo_request(Script::peer_v4(), "93.184.216.34".parse().unwrap(), 1, 1, b""));
+    script.inject(&echo_request(Script::peer_v6(), "2001:db8::9".parse().unwrap(), 1, 1, b""));
+    assert_eq!((drops(&script, DropReason::NotLocal), drops(&script, DropReason::NoSocket)), (0, 2));
+    // Its own addresses are still answered.
+    script.inject(&echo_request(Script::peer_v4(), Script::local_v4(), 1, 1, b""));
+    assert!(matches!(script.expect().transport, Transport::Icmpv4(icmpv4::Message::EchoReply { .. }, _)));
+    script.expect_nothing();
+}
+
+#[test]
+fn a_protocol_that_nothing_takes_is_dropped() {
+    let mut script = Script::new();
+    script.inject(&Ip::new(Script::peer_v4(), Script::local_v4(), 99).build(b"whatever protocol 99 carries"));
+    script.inject(&Ip::new(Script::peer_v6(), Script::local_v6(), 99).build(b"whatever protocol 99 carries"));
+    script.expect_nothing();
+    assert_eq!(drops(&script, DropReason::Protocol), 2);
+    // So is an ICMP message that is no echo.
+    script.inject(&build_icmpv4(&Ip::new(Script::peer_v4(), Script::local_v4(), protocol::ICMP), icmpv4::Message::TimeExceeded { code: 0 }, &[0; 28]));
+    script.inject(&build_icmpv6(&Ip::new(Script::peer_v6(), Script::local_v6(), protocol::ICMPV6), icmpv6::Message::TimeExceeded { code: 0 }, &[0; 48]));
+    script.expect_nothing();
+    assert_eq!(drops(&script, DropReason::IcmpIgnored), 2);
+}
+
+#[test]
+fn echo_requests_to_many_are_answered_only_over_ipv6() {
+    let mut script = Script::new();
+    script.inject(&echo_request(Script::peer_v4(), "10.0.0.255".parse().unwrap(), 1, 1, b""));
+    script.inject(&echo_request(Script::peer_v4(), "224.0.0.1".parse().unwrap(), 1, 1, b""));
+    script.expect_nothing();
+    assert_eq!(drops(&script, DropReason::NoSocket), 2);
+    script.inject(&echo_request(Script::peer_v6(), "ff02::1".parse().unwrap(), 1, 1, b"all nodes"));
+    let reply = script.expect();
+    assert_eq!((reply.src, reply.dst), (Script::local_v6(), Script::peer_v6()), "the answer comes from an address of the interface");
+}
+
+#[test]
+fn extension_headers_are_walked_before_delivery() {
+    let mut script = Script::new();
+    let mut ip = Ip::new(Script::peer_v6(), Script::local_v6(), protocol::ICMPV6);
+    ip.extensions = Some((protocol::HOP_BY_HOP, vec![protocol::DESTINATION, 0, 1, 4, 0, 0, 0, 0, protocol::ICMPV6, 0, 1, 4, 0, 0, 0, 0]));
+    script.inject(&build_icmpv6(&ip, icmpv6::Message::EchoRequest { id: 5, seq: 6 }, b"behind two headers"));
+    let Transport::Icmpv6(message, data) = script.expect().transport else { panic!() };
+    assert_eq!((message, &data[..]), (icmpv6::Message::EchoReply { id: 5, seq: 6 }, &b"behind two headers"[..]));
+
+    // Options the stack does not know, which ask for an error or for silence.
+    ip.extensions = Some((protocol::DESTINATION, vec![protocol::ICMPV6, 0, 0x9e, 4, 0, 0, 0, 0]));
+    script.inject(&build_icmpv6(&ip, icmpv6::Message::EchoRequest { id: 5, seq: 6 }, b""));
+    ip.extensions = Some((protocol::DESTINATION, vec![protocol::ICMPV6, 0, 0x5e, 4, 0, 0, 0, 0]));
+    script.inject(&build_icmpv6(&ip, icmpv6::Message::EchoRequest { id: 5, seq: 6 }, b""));
+    script.expect_nothing();
+    assert_eq!(drops(&script, DropReason::ExtensionHeader), 2);
+    // A packet with nothing behind its headers is taken and that is all.
+    script.inject(&Ip::new(Script::peer_v6(), Script::local_v6(), protocol::NO_NEXT).build(b""));
+    script.expect_nothing();
+    assert_eq!(script.stack.stats().dropped_total(), 2);
+}
+
+#[test]
+fn a_packet_from_the_stack_to_itself_never_reaches_the_device() {
+    let mut script = Script::new();
+    // The answer to a request that claims to come from the stack's own address goes to the
+    // stack itself, where nothing waits for it.
+    script.inject(&echo_request(Script::local_v4(), Script::local_v4(), 1, 1, b"to myself"));
+    script.inject(&echo_request(Script::local_v6(), Script::local_v6(), 1, 1, b"to myself"));
+    script.expect_nothing();
+    assert_eq!(drops(&script, DropReason::NoSocket), 2);
+    assert_eq!(script.stack.stats().dropped_total(), 2);
+    assert_eq!(script.interface.traffic().tx_packets, 0);
+    assert_eq!(script.stack.memory_used(), 0);
+}
+
+#[test]
+fn replies_follow_the_routes() {
+    let script = Script::new();
+    let other = script.stack.add_interface(Interface::ip().ports(2)).unwrap();
+    other.add_address("192.168.7.1/24".parse().unwrap()).unwrap();
+    script.stack.add_route("172.16.0.0/12".parse().unwrap(), Route::through(&other).via("192.168.7.254".parse().unwrap())).unwrap();
+    let (interface, next_hop, src) = script.stack.route("172.16.5.5".parse().unwrap()).unwrap();
+    assert_eq!((interface.id(), next_hop.to_string(), src.to_string()), (other.id(), "192.168.7.254".into(), "192.168.7.1".into()));
+    let (interface, next_hop, src) = script.stack.route("192.168.7.9".parse().unwrap()).unwrap();
+    assert_eq!((interface.id(), next_hop.to_string(), src.to_string()), (other.id(), "192.168.7.9".into(), "192.168.7.1".into()));
+    let (interface, _, src) = script.stack.route("8.8.8.8".parse().unwrap()).unwrap();
+    assert_eq!((interface.id(), src), (script.interface.id(), Script::local_v4()));
+    let (interface, next_hop, src) = script.stack.route(Script::local_v4()).unwrap();
+    assert_eq!((interface.id(), next_hop, src), (script.stack.loopback().id(), Script::local_v4(), Script::local_v4()));
+    let (interface, ..) = script.stack.route("127.9.9.9".parse().unwrap()).unwrap();
+    assert_eq!(interface.id(), script.stack.loopback().id());
+
+    // A request that arrives on the second port of the other interface is answered there.
+    let port = other.port(1);
+    port.input(script.now(), [Received::borrowed(&echo_request("172.16.5.5".parse().unwrap(), "192.168.7.1".parse().unwrap(), 1, 1, b""))]);
+    assert_eq!((other.port(0).waiting(), port.waiting(), script.port.waiting()), (0, 1, 0));
+    script.stack.remove_route("172.16.0.0/12".parse().unwrap()).unwrap();
+    assert_eq!(script.stack.route("172.16.5.5".parse().unwrap()).unwrap().0.id(), script.interface.id());
+    assert_eq!(script.stack.remove_route("172.16.0.0/12".parse().unwrap()), Err(Error::InvalidInput));
+}
+
+#[test]
+fn a_stack_without_a_route_says_so() {
+    let stack = tcpip::Stack::builder().build(tcpip::Instant::ZERO);
+    assert_eq!(stack.route("8.8.8.8".parse().unwrap()).err(), Some(Error::NetworkUnreachable));
+    let interface = stack.add_interface(Interface::ip()).unwrap();
+    stack.add_route("0.0.0.0/0".parse().unwrap(), Route::through(&interface)).unwrap();
+    assert_eq!(stack.route("8.8.8.8".parse().unwrap()).err(), Some(Error::AddressNotAvailable), "an interface without an address has nothing to send from");
+    interface.add_address("10.9.0.1/16".parse().unwrap()).unwrap();
+    assert_eq!(stack.route("8.8.8.8".parse().unwrap()).unwrap().2.to_string(), "10.9.0.1");
+    assert_eq!(stack.add_route("::/0".parse().unwrap(), Route::through(&interface).via("10.9.0.2".parse().unwrap())), Err(Error::InvalidInput));
+}
+
+#[test]
+fn addresses_come_and_go() {
+    let mut script = Script::new();
+    assert_eq!(script.interface.add_address("10.0.0.1/24".parse().unwrap()), Err(Error::AddressInUse));
+    for wrong in ["0.0.0.0/8", "224.0.0.5/24", "10.5.0.255/24", "ff02::5/64", "::/64"] {
+        assert_eq!(script.interface.add_address(wrong.parse().unwrap()), Err(Error::AddressNotAvailable), "{wrong}");
+    }
+    script.interface.add_address("10.5.0.7/24".parse().unwrap()).unwrap();
+    assert_eq!(script.interface.addresses().len(), 3);
+    script.inject(&echo_request("10.5.0.9".parse().unwrap(), "10.5.0.7".parse().unwrap(), 1, 1, b""));
+    let reply = script.expect();
+    assert_eq!(reply.src.to_string(), "10.5.0.7");
+    script.interface.remove_address("10.5.0.7".parse().unwrap()).unwrap();
+    assert_eq!(script.interface.remove_address("10.5.0.7".parse().unwrap()), Err(Error::AddressNotAvailable));
+    script.inject(&echo_request("10.5.0.9".parse().unwrap(), "10.5.0.7".parse().unwrap(), 1, 1, b""));
+    script.expect_nothing();
+    assert_eq!(drops(&script, DropReason::NotLocal), 1);
+    assert_eq!(script.stack.add_interface(Interface::ip().mtu(67)).err(), Some(Error::InvalidInput));
+    assert_eq!(script.stack.add_interface(Interface::ip().ports(0)).err(), Some(Error::InvalidInput));
+    assert_eq!(script.interface.set_mtu(70_000), Err(Error::InvalidInput));
+}
+
+#[test]
+fn the_source_of_a_packet_is_chosen_by_its_destination() {
+    let script = Script::new();
+    script.interface.add_address("fe80::1/64".parse().unwrap()).unwrap();
+    script.interface.add_address("10.0.0.77/24".parse().unwrap()).unwrap();
+    script.interface.add_address("192.168.1.1/24".parse().unwrap()).unwrap();
+    let source = |dst: &str| script.stack.route(dst.parse().unwrap()).unwrap().2.to_string();
+    assert_eq!(source("fe80::99"), "fe80::1", "a link-local destination is reached from the link-local address");
+    assert_eq!(source("2001:db8::1"), "fd00::1", "a global one from the address of the widest scope");
+    assert_eq!(source("192.168.1.50"), "192.168.1.1", "the address that shares the most bits");
+    assert_eq!(source("10.0.0.64"), "10.0.0.77");
+    assert_eq!(source("10.0.0.2"), "10.0.0.1");
+}
+
+#[test]
+fn packets_leave_in_batches_in_order() {
+    let script = Script::new();
+    let requests: Vec<Vec<u8>> = (0..150u16).map(|seq| echo_request(Script::peer_v4(), Script::local_v4(), 9, seq, b"")).collect();
+    assert_eq!(script.port.waiting(), 0);
+    script.port.input(script.now(), requests.iter().map(|request| Received::borrowed(request)));
+    assert_eq!(script.port.waiting(), 150);
+    let mut batches = Vec::new();
+    let mut seqs = Vec::new();
+    script.port.output(script.now(), &mut |packets| {
+        batches.push(packets.len());
+        for packet in packets {
+            seqs.push(u16::from_be_bytes([packet.head[26], packet.head[27]]));
+        }
+    });
+    assert_eq!(batches, [64, 64, 22]);
+    assert_eq!(seqs, (0..150).collect::<Vec<u16>>());
+    assert_eq!((script.port.waiting(), script.stack.memory_used()), (0, 0));
+    assert_eq!(script.interface.traffic().tx_packets, 150);
+}
+
+#[test]
+fn a_device_that_completes_checksums_gets_them_as_they_are() {
+    // Nothing the IP layer sends on its own leaves a checksum to the device; the reply to an
+    // echo request is complete either way.
+    let offload = Offload { checksum: true };
+    let mut script = Script::with(Interface::ip().offload(offload));
+    script.inject(&echo_request(Script::peer_v4(), Script::local_v4(), 1, 1, b"data"));
+    let (_, sent) = script.next_sent().unwrap();
+    assert!(!sent.partial && sent.gso.is_none());
+    assert!(matches!(sent.parse().transport, Transport::Icmpv4(icmpv4::Message::EchoReply { .. }, _)));
+}
+
+#[test]
+fn a_port_wakes_whoever_waits_for_its_packets() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let count = Arc::new(Count(AtomicUsize::new(0)));
+    let waker = Waker::from(count.clone());
+    let mut cx = Context::from_waker(&waker);
+
+    let mut script = Script::new();
+    assert_eq!(script.port.poll_output(&mut cx), Poll::Pending);
+    assert_eq!(script.port.poll_output(&mut cx), Poll::Pending);
+    script.port.input(script.now(), [Received::borrowed(&echo_request(Script::peer_v4(), Script::local_v4(), 1, 1, b""))]);
+    assert_eq!(count.0.load(Ordering::SeqCst), 1);
+    assert_eq!(script.port.poll_output(&mut cx), Poll::Ready(()));
+    script.collect();
+    assert_eq!(script.port.poll_output(&mut cx), Poll::Pending);
+    // A packet that brings no answer wakes nobody.
+    script.port.input(script.now(), [Received::borrowed(&[0u8; 4])]);
+    assert_eq!(count.0.load(Ordering::SeqCst), 1);
+}
