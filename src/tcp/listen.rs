@@ -1,0 +1,250 @@
+//! Listening: which SYNs the stack takes, and where the connections they open wait for the
+//! application.
+
+use std::collections::VecDeque;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, PoisonError};
+use std::task::Waker;
+
+use hashbrown::HashMap;
+
+use super::shard::ConnId;
+use super::TcpOptions;
+use crate::error::{Error, Result};
+use crate::random::Key;
+use crate::sync::atomic::{AtomicUsize, Ordering};
+use crate::sync::{Mutex, MutexGuard, RwLock};
+
+/// What a listener or a socket is bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Local {
+    /// One address and port.
+    Addr(SocketAddr),
+    /// One port, on every address that packets for the stack go to.
+    Port(u16),
+    /// Everything that nothing more specific takes: every address and every port. On an
+    /// interface that takes packets to every address, this is every connection that anyone
+    /// behind the interface opens to anywhere.
+    Any,
+}
+
+/// How a listener is set up.
+#[derive(Clone, Debug)]
+pub struct ListenOptions {
+    /// How many connections may wait for their handshake or for the application at a time.
+    pub backlog: usize,
+    /// The options of the connections that come in.
+    pub connection: TcpOptions,
+}
+
+impl Default for ListenOptions {
+    fn default() -> ListenOptions {
+        ListenOptions { backlog: 4096, connection: TcpOptions::default() }
+    }
+}
+
+/// The connections of a listener that are ready for the application.
+#[derive(Default)]
+struct Queue {
+    ready: VecDeque<(u32, ConnId)>,
+    waker: Option<Waker>,
+    closed: bool,
+}
+
+/// A listener as the stack holds it.
+pub(crate) struct Listener {
+    pub local: Local,
+    pub options: ListenOptions,
+    queue: Mutex<Queue>,
+    /// How many connections wait for their handshake.
+    pending: AtomicUsize,
+}
+
+impl Listener {
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether another connection may start its handshake; if so it counts from now on.
+    pub fn admit(&self) -> bool {
+        let waiting = self.queue().ready.len() + self.pending.load(Ordering::Relaxed);
+        if waiting >= self.options.backlog {
+            return false;
+        }
+        self.pending.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// A connection that was admitted is gone before its handshake was done.
+    pub fn gone(&self) {
+        self.pending.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// A connection that was admitted is ready for the application. Returns whether the
+    /// listener is still there to take it.
+    pub fn ready(&self, shard: u32, id: ConnId, wakers: &mut Vec<Waker>) -> bool {
+        self.pending.fetch_sub(1, Ordering::Relaxed);
+        let mut queue = self.queue();
+        if queue.closed {
+            return false;
+        }
+        queue.ready.push_back((shard, id));
+        wakers.extend(queue.waker.take());
+        true
+    }
+
+    /// The next connection that is ready, or the note that `waker` waits for one.
+    pub fn next(&self, waker: Option<&Waker>) -> Result<Option<(u32, ConnId)>> {
+        let mut queue = self.queue();
+        if let Some(next) = queue.ready.pop_front() {
+            return Ok(Some(next));
+        }
+        if queue.closed {
+            return Err(Error::Closed);
+        }
+        if let Some(waker) = waker {
+            match &mut queue.waker {
+                Some(waiting) if waiting.will_wake(waker) => {}
+                slot => *slot = Some(waker.clone()),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Closes the listener and returns the connections nobody took.
+    pub fn close(&self) -> Vec<(u32, ConnId)> {
+        let mut queue = self.queue();
+        queue.closed = true;
+        queue.waker = None;
+        queue.ready.drain(..).collect()
+    }
+}
+
+/// How many parts the table of listeners is divided into, each with a lock of its own.
+const PARTS: usize = 16;
+
+/// The listeners on an address and port, or on a port of every address.
+type Bound = HashMap<(Option<IpAddr>, u16), Arc<Listener>, Key>;
+
+/// The listeners of a stack.
+pub(crate) struct Listeners {
+    /// The listeners on an address and port or on a port, by their port.
+    parts: [RwLock<Bound>; PARTS],
+    /// The listener that takes everything else.
+    any: RwLock<Option<Arc<Listener>>>,
+}
+
+impl Listeners {
+    pub fn new(key: Key) -> Listeners {
+        Listeners { parts: std::array::from_fn(|_| RwLock::new(HashMap::with_hasher(key))), any: RwLock::new(None) }
+    }
+
+    /// Adds a listener, unless another one is bound to the same thing.
+    pub fn add(&self, local: Local, options: ListenOptions) -> Result<Arc<Listener>> {
+        let listener = Arc::new(Listener { local, options, queue: Mutex::new(Queue::default()), pending: AtomicUsize::new(0) });
+        let key = match local {
+            Local::Any => {
+                let mut any = self.any.write().unwrap_or_else(PoisonError::into_inner);
+                if any.is_some() {
+                    return Err(Error::AddressInUse);
+                }
+                *any = Some(listener.clone());
+                return Ok(listener);
+            }
+            Local::Port(0) => return Err(Error::InvalidInput),
+            Local::Addr(addr) if addr.port() == 0 => return Err(Error::InvalidInput),
+            Local::Port(port) => (None, port),
+            Local::Addr(addr) => (Some(addr.ip()), addr.port()),
+        };
+        let mut part = self.parts[usize::from(key.1) % PARTS].write().unwrap_or_else(PoisonError::into_inner);
+        if part.contains_key(&key) {
+            return Err(Error::AddressInUse);
+        }
+        part.insert(key, listener.clone());
+        Ok(listener)
+    }
+
+    /// Takes a listener out.
+    pub fn remove(&self, listener: &Arc<Listener>) {
+        let key = match listener.local {
+            Local::Any => {
+                let mut any = self.any.write().unwrap_or_else(PoisonError::into_inner);
+                if any.as_ref().is_some_and(|current| Arc::ptr_eq(current, listener)) {
+                    *any = None;
+                }
+                return;
+            }
+            Local::Port(port) => (None, port),
+            Local::Addr(addr) => (Some(addr.ip()), addr.port()),
+        };
+        let mut part = self.parts[usize::from(key.1) % PARTS].write().unwrap_or_else(PoisonError::into_inner);
+        if part.get(&key).is_some_and(|current| Arc::ptr_eq(current, listener)) {
+            part.remove(&key);
+        }
+    }
+
+    /// The listener that takes a SYN to `local`: the one on that address and port, else the
+    /// one on that port, else the one that takes everything.
+    pub fn find(&self, local: SocketAddr) -> Option<Arc<Listener>> {
+        let part = self.parts[usize::from(local.port()) % PARTS].read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(listener) = part.get(&(Some(local.ip()), local.port())).or_else(|| part.get(&(None, local.port()))) {
+            return Some(listener.clone());
+        }
+        drop(part);
+        self.any.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Whether a listener is bound to the port `port`, on some address or on all.
+    pub fn uses_port(&self, port: u16) -> bool {
+        let part = self.parts[usize::from(port) % PARTS].read().unwrap_or_else(PoisonError::into_inner);
+        part.keys().any(|(_, bound)| *bound == port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::random::Keys;
+
+    #[test]
+    fn the_most_specific_listener_takes_a_syn() {
+        let listeners = Listeners::new(Keys::new([0; 32]).tables);
+        let exact = listeners.add(Local::Addr("10.0.0.1:443".parse().unwrap()), ListenOptions::default()).unwrap();
+        let port = listeners.add(Local::Port(443), ListenOptions::default()).unwrap();
+        assert!(Arc::ptr_eq(&listeners.find("10.0.0.1:443".parse().unwrap()).unwrap(), &exact));
+        assert!(Arc::ptr_eq(&listeners.find("10.0.0.2:443".parse().unwrap()).unwrap(), &port));
+        assert!(listeners.find("10.0.0.1:80".parse().unwrap()).is_none());
+        let any = listeners.add(Local::Any, ListenOptions::default()).unwrap();
+        assert!(Arc::ptr_eq(&listeners.find("10.0.0.1:80".parse().unwrap()).unwrap(), &any));
+        assert!(Arc::ptr_eq(&listeners.find("[fd00::1]:443".parse().unwrap()).unwrap(), &port));
+        assert_eq!(listeners.add(Local::Port(443), ListenOptions::default()).err(), Some(Error::AddressInUse));
+        assert_eq!(listeners.add(Local::Any, ListenOptions::default()).err(), Some(Error::AddressInUse));
+        assert_eq!(listeners.add(Local::Port(0), ListenOptions::default()).err(), Some(Error::InvalidInput));
+        assert!(listeners.uses_port(443) && !listeners.uses_port(80));
+        listeners.remove(&port);
+        assert!(Arc::ptr_eq(&listeners.find("10.0.0.2:443".parse().unwrap()).unwrap(), &any));
+        listeners.remove(&any);
+        listeners.remove(&any);
+        assert!(listeners.find("10.0.0.2:443".parse().unwrap()).is_none());
+        assert!(listeners.uses_port(443), "the listener on one address is still there");
+    }
+
+    #[test]
+    fn a_listener_admits_no_more_than_its_backlog() {
+        let listeners = Listeners::new(Keys::new([0; 32]).tables);
+        let listener = listeners.add(Local::Port(80), ListenOptions { backlog: 2, ..ListenOptions::default() }).unwrap();
+        assert!(listener.admit() && listener.admit() && !listener.admit());
+        listener.gone();
+        assert!(listener.admit());
+        let mut wakers = Vec::new();
+        assert!(listener.ready(3, ConnId::NONE, &mut wakers));
+        assert!(!listener.admit(), "a connection that waits for the application still counts");
+        assert_eq!(listener.next(None), Ok(Some((3, ConnId::NONE))));
+        assert_eq!(listener.next(None), Ok(None));
+        assert!(listener.admit());
+        assert!(listener.ready(4, ConnId::NONE, &mut wakers));
+        assert_eq!(listener.close(), [(4, ConnId::NONE)]);
+        assert!(!listener.ready(5, ConnId::NONE, &mut wakers));
+        assert_eq!(listener.next(None), Err(Error::Closed));
+    }
+}

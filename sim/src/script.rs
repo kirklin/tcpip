@@ -5,9 +5,10 @@ use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use tcpip::{Instant, Interface, InterfaceBuilder, Port, Received, Route, Stack};
+use tcpip::{Instant, Interface, InterfaceBuilder, ListenOptions, Local, Port, Received, Route, Stack, TcpListener, TcpStream};
 
 use crate::packet::{Parsed, Sent};
+use crate::peer::{Peer, now};
 
 /// A stack under test and what it has sent.
 pub struct Script {
@@ -17,6 +18,8 @@ pub struct Script {
     pub interface: Interface,
     /// The one port of the interface.
     pub port: Port,
+    /// Listeners that live as long as the script.
+    pub listeners: Vec<TcpListener>,
     now: Instant,
     sent: VecDeque<(Instant, Sent)>,
 }
@@ -63,7 +66,45 @@ impl Script {
         stack.add_route("0.0.0.0/0".parse().unwrap(), Route::through(&interface)).unwrap();
         stack.add_route("::/0".parse().unwrap(), Route::through(&interface)).unwrap();
         let port = interface.port(0);
-        Script { stack, interface, port, now, sent: VecDeque::new() }
+        Script { stack, interface, port, listeners: Vec::new(), now, sent: VecDeque::new() }
+    }
+
+    /// A stack that listens on port 80 with `options`, a peer that `configure` has set up and
+    /// that has opened a connection to it, and the stream of that connection.
+    pub fn established_with(options: ListenOptions, configure: impl FnOnce(&mut Peer)) -> (Script, Peer, TcpStream) {
+        let mut script = Script::new();
+        let listener = script.stack.tcp_listen(Local::Port(80), options).expect("port 80 is free");
+        let mut peer = Peer::v4(80);
+        configure(&mut peer);
+        peer.open(&mut script);
+        let stream = now(now(listener.accept()).expect("a connection is ready").accept()).expect("the handshake is done");
+        script.listeners.push(listener);
+        script.expect_nothing();
+        (script, peer, stream)
+    }
+
+    /// A stack that listens on port 80, a peer that has opened a connection to it, and the
+    /// stream of that connection.
+    pub fn established() -> (Script, Peer, TcpStream) {
+        Script::established_with(ListenOptions::default(), |_| {})
+    }
+
+    /// Writes `data` to a stream, which has to take all of it, and takes what the stack sends
+    /// for it.
+    pub fn write(&mut self, stream: &TcpStream, data: &[u8]) {
+        let mut bytes = bytes::Bytes::copy_from_slice(data);
+        assert_eq!(stream.try_send(&mut bytes), Ok(data.len()), "the stream takes all of the data");
+        self.collect();
+    }
+
+    /// Everything a stream has to read now.
+    pub fn read(&mut self, stream: &TcpStream) -> Vec<u8> {
+        let mut data = Vec::new();
+        while let Ok(Some(piece)) = stream.try_recv() {
+            data.extend_from_slice(&piece);
+        }
+        self.collect();
+        data
     }
 
     /// The IPv4 address of the stack.
@@ -101,9 +142,31 @@ impl Script {
         });
     }
 
+    /// Moves time on to `at`, stopping at every moment the stack has something to do.
+    pub fn run_until(&mut self, at: Instant) {
+        assert!(at >= self.now, "time does not go back");
+        while let Some(timer) = self.stack.next_timer().filter(|timer| *timer <= at) {
+            self.now = self.now.max(timer);
+            self.stack.advance(self.now);
+            self.collect();
+        }
+        self.now = at;
+        self.stack.advance(at);
+        self.collect();
+    }
+
+    /// Moves time on to the next moment the stack has something to do, or to `limit` if that
+    /// comes first.
+    pub fn run_next(&mut self, limit: Instant) {
+        let next = self.stack.next_timer().map_or(limit, |timer| timer.min(limit)).max(self.now);
+        self.now = next;
+        self.stack.advance(next);
+        self.collect();
+    }
+
     /// Moves time on by `duration`.
     pub fn sleep(&mut self, duration: Duration) {
-        self.now += duration;
+        self.run_until(self.now + duration);
     }
 
     /// Hands the stack a packet that is lent to it, as it is.

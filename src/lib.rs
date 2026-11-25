@@ -1,5 +1,5 @@
-//! IP and ICMP over IPv4 and IPv6 in user space: IP packets come in from devices, and what the
-//! stack answers goes back out to them.
+//! TCP and ICMP over IPv4 and IPv6 in user space: IP packets on one side, connections on the
+//! other.
 
 #![forbid(unsafe_code)]
 
@@ -9,15 +9,19 @@ pub mod error;
 pub mod ip;
 pub mod port;
 pub mod random;
+pub mod socket;
 pub mod stack;
 pub mod stats;
 mod sync;
+pub mod tcp;
 pub mod time;
 pub mod wire;
 
 pub use address::Prefix;
 pub use error::{Error, Result};
 pub use port::{Data, Port, Received, Transmit};
-pub use stack::{Builder, Interface, InterfaceBuilder, Offload, Route, Stack};
-pub use stats::{DropReason, IcmpCounts, IpCounts, Stats, Traffic};
+pub use socket::tcp::{Connect, Incoming, TcpListener, TcpStream};
+pub use stack::{Builder, Clock, Connection, Interface, InterfaceBuilder, Offload, Route, Stack};
+pub use stats::{DropReason, IcmpCounts, IpCounts, Stats, TcpCounts, Traffic};
+pub use tcp::{ListenOptions, Local, TcpOptions};
 pub use time::Instant;

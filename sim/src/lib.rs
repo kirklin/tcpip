@@ -4,6 +4,10 @@
 #![forbid(unsafe_code)]
 
 pub mod packet;
+pub mod peer;
 pub mod script;
+pub mod world;
 
+pub use peer::{Peer, Wire, now, poll_once};
 pub use script::Script;
+pub use world::{Link, LinkStats, World};

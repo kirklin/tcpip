@@ -13,13 +13,15 @@ use std::task::Waker;
 use bytes::Bytes;
 use smallvec::SmallVec;
 use xtun_wire::checksum::Sum;
-use xtun_wire::Checksum;
+use xtun_wire::{Checksum, Gso};
 
 use crate::address::{scope_v4, scope_v6, valid_source_v4, valid_source_v6};
 use crate::error::{Error, Result};
 use crate::port::{Data, Queued, Received};
 use crate::stack::{Config, Iface, Inner};
 use crate::stats::DropReason;
+use crate::tcp::demux::Batch;
+use crate::tcp::shard::ShardGuard;
 use crate::time::Instant;
 use crate::wire::{self, ipv4, ipv6, protocol};
 
@@ -27,11 +29,12 @@ use crate::wire::{self, ipv4, ipv6, protocol};
 /// port.
 const QUEUE_LIMIT: usize = 4096;
 
-/// One call into the stack: the configuration it works with from beginning to end, and what
-/// it leaves to be done once every lock is released.
+/// One call into the stack: the configuration it works with from beginning to end, the moment
+/// it happens at, and what it leaves to be done once every lock is released.
 pub(crate) struct Context<'s> {
     pub inner: &'s Inner,
     pub config: Arc<Config>,
+    pub now: Instant,
     /// Packets from the stack to itself, which enter again before the call returns.
     looped: VecDeque<Looped>,
     /// Who is to be woken.
@@ -41,14 +44,24 @@ pub(crate) struct Context<'s> {
 /// A packet from the stack to itself.
 struct Looped {
     bytes: Bytes,
+    memory: usize,
     checksum: Checksum,
 }
 
 impl<'s> Context<'s> {
-    /// The context of a call at the moment `now`, which the stack takes note of.
+    /// The context of a call at the moment `now`.
     pub fn new(inner: &'s Inner, now: Instant) -> Context<'s> {
-        inner.see(now);
-        Context { inner, config: inner.config(), looped: VecDeque::new(), wakers: Vec::new() }
+        Context { inner, config: inner.config(), now: inner.see(now), looped: VecDeque::new(), wakers: Vec::new() }
+    }
+
+    /// Locks a shard for this call. Time does not go back for a shard: a call that comes to
+    /// it after another, which may have read the clock later, goes on from the latest moment
+    /// that any call has named. A connection is therefore never worked on at a moment before
+    /// one it was worked on already, and the timestamps it sends never fall.
+    pub fn shard(&mut self, index: usize) -> ShardGuard<'s> {
+        let shard = self.inner.shards[index].lock();
+        self.now = self.inner.see(self.now);
+        shard
     }
 
     /// Counts a packet dropped for `reason`.
@@ -61,9 +74,11 @@ impl<'s> Context<'s> {
     pub fn finish(mut self) {
         while let Some(packet) = self.looped.pop_front() {
             let loopback = self.config.loopback().clone();
-            let origin = Origin::Handed { bytes: &packet.bytes };
-            let arrival = Arrival { iface: &loopback, port: 0, origin, checksum: packet.checksum };
-            input_packet(&mut self, arrival, &packet.bytes);
+            let origin = Origin::Handed { bytes: &packet.bytes, memory: packet.memory };
+            let arrival = Arrival { iface: &loopback, port: 0, origin, checksum: packet.checksum, gso: None };
+            let mut batch = Batch::new();
+            input_packet(&mut self, arrival, &packet.bytes, &mut batch);
+            batch.run(&mut self);
         }
         for waker in self.wakers.drain(..) {
             waker.wake();
@@ -76,8 +91,9 @@ impl<'s> Context<'s> {
 pub(crate) enum Origin<'a> {
     /// In memory that is lent for the call.
     Lent,
-    /// In memory that was handed over.
-    Handed { bytes: &'a Bytes },
+    /// In memory that was handed over: `memory` bytes stay allocated for as long as a slice of
+    /// `bytes` lives.
+    Handed { bytes: &'a Bytes, memory: usize },
 }
 
 /// Why a packet counts as local.
@@ -101,6 +117,7 @@ pub(crate) struct Packet<'a> {
     pub src: IpAddr,
     pub dst: IpAddr,
     pub protocol: u8,
+    pub tos: u8,
     /// The whole packet, from its IP header on.
     pub data: &'a [u8],
     /// Where the transport header starts.
@@ -108,6 +125,7 @@ pub(crate) struct Packet<'a> {
     pub origin: Origin<'a>,
     /// How far the transport checksum is done; a partial one counts from the start of `data`.
     pub checksum: Checksum,
+    pub gso: Option<Gso>,
     pub local: Local,
 }
 
@@ -122,26 +140,41 @@ impl<'a> Packet<'a> {
         self.checksum == Checksum::Unverified
     }
 
+    /// The sum of the pseudo header for a transport payload of `len` bytes.
+    pub fn pseudo(&self, len: usize) -> Sum {
+        pseudo(self.src, self.dst, self.protocol, len)
+    }
+
     /// The bytes of `part`, a part of `data`, to keep: a slice of the memory that was handed
     /// over, or a copy.
     pub fn keep(&self, inner: &Inner, part: &'a [u8]) -> SmallVec<[Bytes; 2]> {
         match self.origin {
-            Origin::Handed { bytes } => SmallVec::from_iter([bytes.slice_ref(part)]),
+            Origin::Handed { bytes, .. } => SmallVec::from_iter([bytes.slice_ref(part)]),
             Origin::Lent => inner.pool.copy(part).into_iter().map(|chunk| chunk.bytes).collect(),
         }
     }
 }
 
+/// The sum of the pseudo header of a transport payload of `len` bytes between two addresses of
+/// one family.
+pub(crate) fn pseudo(src: IpAddr, dst: IpAddr, protocol: u8, len: usize) -> Sum {
+    match (src, dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => xtun_wire::checksum::pseudo_v4(&src.octets(), &dst.octets(), protocol, len as u16),
+        (IpAddr::V6(src), IpAddr::V6(dst)) => xtun_wire::checksum::pseudo_v6(&src.octets(), &dst.octets(), protocol, len as u32),
+        _ => unreachable!("a packet has addresses of one family"),
+    }
+}
+
 /// Takes a frame from a device.
-pub(crate) fn input_frame(context: &mut Context<'_>, iface: &Arc<Iface>, port: usize, frame: &Received<'_>) {
+pub(crate) fn input_frame<'f>(context: &mut Context<'_>, iface: &'f Arc<Iface>, port: usize, frame: &'f Received<'_>, batch: &mut Batch<'f>) {
     let (data, origin) = match &frame.data {
         Data::Borrowed(data) => (*data, Origin::Lent),
-        Data::Owned { bytes, .. } => (&bytes[..], Origin::Handed { bytes }),
+        Data::Owned { bytes, memory } => (&bytes[..], Origin::Handed { bytes, memory: *memory }),
     };
     iface.state.counters.received(data.len());
     context.inner.stats.total.received(data.len());
-    let arrival = Arrival { iface, port, origin, checksum: frame.checksum };
-    input_packet(context, arrival, data);
+    let arrival = Arrival { iface, port, origin, checksum: frame.checksum, gso: frame.gso };
+    input_packet(context, arrival, data, batch);
 }
 
 /// How a packet arrived.
@@ -151,13 +184,14 @@ struct Arrival<'f> {
     port: usize,
     origin: Origin<'f>,
     checksum: Checksum,
+    gso: Option<Gso>,
 }
 
-/// Takes an IP packet.
-fn input_packet<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8]) {
+/// Takes an IP packet. What it holds for TCP goes into `batch`.
+fn input_packet<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8], batch: &mut Batch<'f>) {
     match data.first().map(|byte| byte >> 4) {
-        Some(4) => input_v4(context, arrival, data),
-        Some(6) => input_v6(context, arrival, data),
+        Some(4) => input_v4(context, arrival, data, batch),
+        Some(6) => input_v6(context, arrival, data, batch),
         _ => context.dropped(DropReason::IpHeader),
     }
 }
@@ -169,8 +203,8 @@ fn header_error(error: wire::Error) -> DropReason {
     }
 }
 
-fn input_v4<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8]) {
-    let Arrival { iface, port, origin, checksum } = arrival;
+fn input_v4<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8], batch: &mut Batch<'f>) {
+    let Arrival { iface, port, origin, checksum, gso } = arrival;
     // Packets of the stack to itself were never on a wire.
     let header = match ipv4::Header::parse(data, !iface.is_loopback()) {
         Ok(header) => header,
@@ -192,21 +226,23 @@ fn input_v4<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8])
         src: IpAddr::V4(header.src),
         dst: IpAddr::V4(header.dst),
         protocol: header.protocol,
+        tos: header.tos,
         data: &data[..header.total_len],
         offset: header.header_len,
         origin,
         checksum,
+        gso,
         local,
     };
     // The stack does not put fragments together.
     if header.is_fragment() {
         return context.dropped(DropReason::Reassembly);
     }
-    deliver(context, &packet);
+    deliver(context, &packet, batch);
 }
 
-fn input_v6<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8]) {
-    let Arrival { iface, port, origin, checksum } = arrival;
+fn input_v6<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8], batch: &mut Batch<'f>) {
+    let Arrival { iface, port, origin, checksum, gso } = arrival;
     let header = match ipv6::Header::parse(data) {
         Ok(header) => header,
         Err(error) => return context.dropped(header_error(error)),
@@ -225,10 +261,12 @@ fn input_v6<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8])
         src: IpAddr::V6(header.src),
         dst: IpAddr::V6(header.dst),
         protocol: header.next_header,
+        tos: header.traffic_class,
         data,
         offset: ipv6::HEADER_LEN,
         origin,
         checksum,
+        gso,
         local,
     };
     let Ok(upper) = ipv6::walk(data, &header) else {
@@ -240,7 +278,7 @@ fn input_v6<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8])
     if upper.fragment.is_some() {
         return context.dropped(DropReason::Reassembly);
     }
-    deliver(context, &packet);
+    deliver(context, &packet, batch);
 }
 
 /// Whether a packet to `dst` that arrived on `iface` is for the stack, and why.
@@ -258,9 +296,10 @@ fn classify(config: &Config, iface: &Iface, dst: IpAddr) -> Option<Local> {
 }
 
 /// Hands a packet for the stack to what takes its protocol.
-fn deliver(context: &mut Context<'_>, packet: &Packet<'_>) {
+fn deliver<'f>(context: &mut Context<'_>, packet: &Packet<'f>, batch: &mut Batch<'f>) {
     context.inner.stats.ip.delivered.fetch_add(1, Ordering::Relaxed);
     match (packet.protocol, packet.dst) {
+        (protocol::TCP, _) => batch.push(context, packet),
         (protocol::ICMP, IpAddr::V4(_)) => icmp::input_v4(context, packet),
         (protocol::ICMPV6, IpAddr::V6(_)) => icmp::input_v6(context, packet),
         (protocol::NO_NEXT, IpAddr::V6(_)) => {}
@@ -446,7 +485,8 @@ pub(crate) fn send(context: &mut Context<'_>, path: &Path, mut egress: Egress) -
         return Err(Error::MessageTooLong);
     }
     if iface.is_loopback() {
-        // The packet in one piece, as it comes in again.
+        // The packet in one piece, in memory of exactly its size: whoever keeps its payload
+        // is counted for what it holds and no more.
         let mut packet = Vec::with_capacity(total);
         packet.resize(ip_len, 0);
         emit_header(context.inner, path, &egress, transport_len + body_len, &mut packet);
@@ -454,11 +494,12 @@ pub(crate) fn send(context: &mut Context<'_>, path: &Path, mut egress: Egress) -
         for piece in &egress.body {
             packet.extend_from_slice(piece);
         }
+        let (bytes, memory) = (Bytes::from(packet), total);
         let checksum = match egress.checksum {
             Checksum::Partial { start, offset } => Checksum::Partial { start: start + ip_len as u16, offset },
             other => other,
         };
-        context.looped.push_back(Looped { bytes: Bytes::from(packet), checksum });
+        context.looped.push_back(Looped { bytes, memory, checksum });
         return Ok(());
     }
     if total > path.mtu() {

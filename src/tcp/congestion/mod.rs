@@ -1,0 +1,218 @@
+//! Congestion control: how much a connection may have in flight, and how fast it may send.
+
+mod prr;
+mod reno;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+pub use prr::Prr;
+pub use reno::Reno;
+
+use crate::time::Instant;
+
+/// What a congestion controller is told about the connection it controls.
+#[derive(Clone, Copy, Debug)]
+pub struct Sender {
+    /// The largest payload of one packet, in bytes.
+    pub mss: u32,
+    /// How many bytes are on their way: sent, neither acknowledged nor reported as received
+    /// nor counted as lost, and what was sent again of those that were. In
+    /// [`Congestion::on_sent`] this is the count before the bytes that are being sent.
+    pub in_flight: u32,
+    /// What a reduction starts from: the bytes that were sent and not acknowledged before the
+    /// event that is being handled (RFC 5681, section 3.1, FlightSize), or what one round
+    /// trip has acknowledged of late if that is more (RFC 7661, section 4.5.1, pipeACK).
+    pub flight: u32,
+    /// How many of those bytes the peer had reported as received by then: they are not
+    /// delivered again while a loss is repaired (RFC 9937, section 6.1).
+    pub sacked: u32,
+    /// The smoothed round-trip time, once one was measured.
+    pub smoothed_rtt: Option<Duration>,
+    /// The smallest round-trip time of the last minutes.
+    pub min_rtt: Option<Duration>,
+    /// How many bytes the peer has acknowledged or reported as received in all.
+    pub delivered: u64,
+    /// How many bytes were counted as lost in all.
+    pub lost: u64,
+    /// Whether the connection has used its whole window lately; one that the application or
+    /// the peer's window holds back gives no reason to enlarge it.
+    pub window_limited: bool,
+    /// Whether the application has nothing more to send at the moment.
+    pub app_limited: bool,
+}
+
+/// What an acknowledgment says about the path.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RateSample {
+    /// How many bytes this acknowledgment newly reported as delivered, cumulatively or in
+    /// SACK blocks.
+    pub delivered: u32,
+    /// How many bytes it acknowledged cumulatively.
+    pub acked: u32,
+    /// How many bytes it made the connection count as lost.
+    pub lost: u32,
+    /// How many packets the delivered bytes arrived in at the peer, as far as the connection
+    /// can tell.
+    pub packets: u32,
+    /// The rate at which data was delivered over the time the sample spans, in bytes a
+    /// second. None when the acknowledgment gave no sample: it reported nothing new, or the
+    /// sample spans less than the smallest round-trip time.
+    pub rate: Option<u64>,
+    /// How long the sample spans.
+    pub interval: Duration,
+    /// How many bytes were delivered over that time.
+    pub span_delivered: u64,
+    /// How many bytes had been delivered in all when the latest packet this acknowledgment
+    /// reports was sent. A packet for which this is at least what [`Sender::delivered`] was
+    /// at the start of a round trip ends that round trip.
+    pub prior_delivered: u64,
+    /// How many bytes were in flight right after that packet was sent.
+    pub tx_in_flight: u32,
+    /// How many bytes were counted as lost between its being sent and now.
+    pub span_lost: u32,
+    /// Whether the application had nothing to send for part of that time.
+    pub app_limited: bool,
+    /// The round-trip time this acknowledgment measured.
+    pub rtt: Option<Duration>,
+    /// How many bytes were in flight before this acknowledgment.
+    pub prior_in_flight: u32,
+}
+
+/// A stretch of data that the connection has come to count as lost.
+#[derive(Clone, Copy, Debug)]
+pub struct Lost {
+    /// How many bytes it has.
+    pub bytes: u32,
+    /// How many bytes were in flight right after it was last sent.
+    pub tx_in_flight: u32,
+    /// How many bytes were counted as lost since it was last sent, itself included.
+    pub lost_since: u32,
+    /// Whether the application had nothing to send when it was sent.
+    pub app_limited: bool,
+}
+
+/// What tells a connection that the path is congested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CongestionEvent {
+    /// Data was lost and is being repaired while more data flows.
+    Loss,
+    /// The retransmission timer ran out.
+    Timeout {
+        /// Whether it ran out before and nothing was acknowledged since: the window is one
+        /// packet above what is on its way once more, and what the controller made of the
+        /// first timeout stands (RFC 5681, section 3.1).
+        repeated: bool,
+    },
+}
+
+/// A congestion control algorithm. One value controls one connection.
+///
+/// The connection calls [`Congestion::on_lost`] for every stretch an acknowledgment or a
+/// timer makes it count as lost, then [`Congestion::on_congestion`] if that starts a
+/// repair, then [`Congestion::on_ack`] for the acknowledgment itself. While it repairs a
+/// loss the window is still the controller's to set: [`Prr`] does what RFC 9937 asks of a
+/// controller that reduces its window by a factor.
+pub trait Congestion: Send {
+    /// Data is being sent: `bytes` bytes, new or again.
+    fn on_sent(&mut self, now: Instant, bytes: u32, sender: &Sender);
+    /// An acknowledgment arrived.
+    fn on_ack(&mut self, now: Instant, sample: &RateSample, sender: &Sender);
+    /// A stretch of data counts as lost.
+    fn on_lost(&mut self, now: Instant, lost: &Lost, sender: &Sender) {
+        let _ = (now, lost, sender);
+    }
+    /// The path showed congestion.
+    fn on_congestion(&mut self, now: Instant, event: CongestionEvent, sender: &Sender);
+    /// Everything that was outstanding when the congestion showed is acknowledged.
+    fn on_recovered(&mut self, now: Instant);
+    /// The connection sends again after sending nothing for `idle`, which is longer than its
+    /// retransmission timeout.
+    fn on_idle(&mut self, now: Instant, idle: Duration);
+    /// How many bytes may be in flight.
+    fn window(&self) -> u32;
+    /// The window below which the connection is in slow start.
+    fn slow_start_threshold(&self) -> u32;
+    /// The name of the algorithm.
+    fn name(&self) -> &'static str;
+}
+
+/// The window a connection starts with: ten packets, at most 14,600 bytes and at least two
+/// packets (RFC 6928).
+pub fn initial_window(mss: u32) -> u32 {
+    mss.saturating_mul(10).min(mss.saturating_mul(2).max(14_600))
+}
+
+/// How long a window that the connection does not use is kept as it is (RFC 7661, section
+/// 4.4, the non-validated period).
+const UNUSED_WINDOW_KEPT: Duration = Duration::from_secs(300);
+
+/// What becomes of a window and a slow start threshold that were not used for `idle`
+/// (RFC 7661, section 4.4.3): for every five minutes, the threshold remembers three
+/// quarters of the window and the window halves, down to the initial window.
+pub fn after_idle(window: u32, threshold: u32, idle: Duration, mss: u32) -> (u32, u32) {
+    let (mut window, mut threshold) = (window, threshold);
+    let floor = initial_window(mss);
+    let mut periods = idle.as_secs() / UNUSED_WINDOW_KEPT.as_secs();
+    while periods > 0 && window > floor {
+        threshold = threshold.max(window / 4 * 3);
+        window = (window / 2).max(floor);
+        periods -= 1;
+    }
+    (window, threshold)
+}
+
+/// Makes a controller for a connection with packets of the given size.
+pub type Build = Arc<dyn Fn(u32) -> Box<dyn Congestion> + Send + Sync>;
+
+/// Which congestion control a connection uses.
+#[derive(Clone, Default)]
+pub enum Algorithm {
+    /// Reno (RFC 5681).
+    #[default]
+    Reno,
+    /// An algorithm of the application's own.
+    Other(Build),
+}
+
+impl std::fmt::Debug for Algorithm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Algorithm::Reno => "Reno",
+            Algorithm::Other(_) => "Other",
+        })
+    }
+}
+
+impl Algorithm {
+    /// A controller for a connection with packets of `mss` bytes.
+    pub fn build(&self, mss: u32) -> Box<dyn Congestion> {
+        match self {
+            Algorithm::Reno => Box::new(Reno::new(mss)),
+            Algorithm::Other(build) => build(mss),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_starts_at_ten_packets() {
+        assert_eq!(initial_window(1000), 10_000);
+        assert_eq!(initial_window(1460), 14_600);
+        assert_eq!(initial_window(9000), 18_000);
+        assert_eq!(initial_window(536), 5_360);
+    }
+
+    #[test]
+    fn a_window_that_is_not_used_shrinks_every_five_minutes() {
+        let minutes = |count: u64| Duration::from_secs(count * 60);
+        assert_eq!(after_idle(80_000, 20_000, minutes(4), 1000), (80_000, 20_000));
+        assert_eq!(after_idle(80_000, 20_000, minutes(5), 1000), (40_000, 60_000));
+        assert_eq!(after_idle(80_000, 20_000, minutes(11), 1000), (20_000, 60_000));
+        assert_eq!(after_idle(80_000, u32::MAX, minutes(60), 1000), (10_000, u32::MAX));
+        assert_eq!(after_idle(6000, 3000, minutes(60), 1000), (6000, 3000), "a window below the initial one stays");
+    }
+}

@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 publish = false
-description = "IP and ICMP over IPv4 and IPv6 in user space: IP packets come in from devices, and what the stack answers goes back out to them"
+description = "TCP and ICMP over IPv4 and IPv6 in user space: IP packets on one side, connections on the other, with segments of up to 64 KiB taken whole"
 
 [dependencies]
 bytes = "1.12"

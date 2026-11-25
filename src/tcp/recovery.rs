@@ -1,0 +1,566 @@
+//! Finding out what was lost and what to do about it: RACK-TLP on connections whose peer
+//! reports what it has received (RFC 8985), duplicate acknowledgments on the others (RFC
+//! 6582), a timeout that looks before it sends everything again (RFC 5682), and taking back
+//! a reduction that data proves to have been needless (RFC 3522, RFC 2883).
+
+use std::time::Duration;
+
+use smallvec::SmallVec;
+
+use super::congestion::{CongestionEvent, Lost, RateSample};
+use super::conn::Tcb;
+use super::input::Segment;
+use super::send::{Dropped, Sent, Tally};
+use super::seq::widen;
+use crate::ip::Context;
+use crate::time::Instant;
+use crate::wire::tcp::Flags;
+
+/// How many acknowledgments in a row that acknowledge nothing new tell of a loss.
+pub(crate) const DUP_THRESH: u32 = 3;
+/// What a peer may delay an acknowledgment by: a probe for a single packet waits that much
+/// longer (RFC 8985, section 7.2).
+const MAX_ACK_DELAY: Duration = Duration::from_millis(200);
+/// What a probe for more than one packet waits on top of two round trips.
+const PROBE_SLACK: Duration = Duration::from_millis(2);
+/// How long a probe waits before any round trip has been measured.
+const FIRST_PROBE: Duration = Duration::from_secs(1);
+/// For how many repairs a reordering window that reports of duplicates have widened stays
+/// wide (RFC 8985, section 6.2, step 4).
+const REORDER_PERSIST: u32 = 16;
+
+/// Where a connection is with the data it has sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// Everything arrives in order, as far as the acknowledgments tell.
+    Open,
+    /// Acknowledgments tell of data that arrived out of order; nothing counts as lost yet.
+    Disorder,
+    /// Data counts as lost and is being sent again while more data flows.
+    Recovery,
+    /// The retransmission timer has run out.
+    Loss,
+}
+
+/// What the retransmission timer of a connection waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wait {
+    /// For the retransmission timeout.
+    Timeout,
+    /// For the moment to probe for the loss of the last packets of a flight.
+    Probe,
+    /// For the time that data sent before something that has arrived may still take.
+    Reorder,
+}
+
+/// What a connection knows about losses.
+#[derive(Clone, Debug)]
+pub(crate) struct Recovery {
+    pub phase: Phase,
+    /// The next offset to send when the phase began; the phase ends when it is acknowledged.
+    pub high: u64,
+    /// The congestion control was told of congestion when the repair that is under way
+    /// began, and is told when it ends. A repair of what went missing for another reason,
+    /// such as a handshake whose other end has not seen this end's part of it, goes without.
+    pub reduced: bool,
+    pub wait: Wait,
+    /// When the retransmission timeout last started to count (RFC 6298, section 5): when
+    /// data was sent with nothing outstanding, when new data was acknowledged, when the
+    /// timeout or a probe went out. Waiting to probe or for late data does not move it.
+    pub timer_base: Instant,
+    /// Of what the peer has reported, the stretch that was sent last.
+    pub rack: Option<Sent>,
+    /// The round trip that stretch took.
+    pub rack_rtt: Duration,
+    /// The highest offset the peer has reported as received.
+    pub fack: u64,
+    /// Data has been seen to arrive out of order.
+    pub reordering_seen: bool,
+    /// The farthest that data has arrived behind data sent after it, in bytes.
+    pub reordering: u64,
+    /// How many quarters of the smallest round-trip time later data is given to arrive.
+    pub reorder_mult: u32,
+    /// For how many more repairs that stays above one.
+    pub reorder_persist: u32,
+    /// Until this offset is acknowledged, further reports of duplicates widen nothing.
+    pub dsack_round: Option<u64>,
+    /// The next offset to send when the last probe went out, while its fate is unknown.
+    pub probe_end: Option<u64>,
+    /// That probe was data sent again.
+    pub probe_again: bool,
+    /// Output is to send a probe.
+    pub probe_due: bool,
+    /// No probe is scheduled until new data is sent or acknowledged.
+    pub no_probe: bool,
+    /// A round trip was measured since the last probe.
+    pub rtt_since_probe: bool,
+    /// How many bytes duplicate acknowledgments stand for, on a connection whose peer does
+    /// not report what it has received.
+    pub reno_sacked: u64,
+    /// Duplicate acknowledgments of this offset are left over from a repair that is done
+    /// (RFC 6582, section 3.2, step 2).
+    pub hold: Option<u64>,
+}
+
+impl Recovery {
+    pub fn new() -> Recovery {
+        Recovery {
+            phase: Phase::Open,
+            high: 0,
+            reduced: false,
+            wait: Wait::Timeout,
+            timer_base: Instant::ZERO,
+            rack: None,
+            rack_rtt: Duration::ZERO,
+            fack: 0,
+            reordering_seen: false,
+            reordering: 0,
+            reorder_mult: 1,
+            reorder_persist: 0,
+            dsack_round: None,
+            probe_end: None,
+            probe_again: false,
+            probe_due: false,
+            no_probe: false,
+            rtt_since_probe: true,
+            reno_sacked: 0,
+            hold: None,
+        }
+    }
+}
+
+/// What the SACK option of a segment reports.
+#[derive(Default)]
+struct Reports {
+    /// Data that arrived twice (RFC 2883).
+    duplicate: Option<(u64, u64)>,
+    /// Data that arrived beyond what is acknowledged.
+    blocks: SmallVec<[(u64, u64); 4]>,
+}
+
+impl Reports {
+    /// Reads the blocks of `seg`, which acknowledges everything before `ack`.
+    fn of(conn: &Tcb, seg: &Segment, ack: u64) -> Reports {
+        let mut reports = Reports::default();
+        if !conn.sack {
+            return reports;
+        }
+        let (una, nxt) = (conn.snd.una, conn.snd.nxt);
+        let base = conn.seq(una);
+        let wide = |(left, right): (u32, u32)| (widen(left, base, una), widen(right, base, una));
+        let blocks = seg.options.sack_blocks();
+        for (index, block) in blocks.iter().enumerate() {
+            let (left, right) = wide(*block);
+            if left < 0 || left >= right || right > nxt as i64 {
+                continue;
+            }
+            let (left, right) = (left as u64, right as u64);
+            if index == 0 {
+                // The first block tells of a duplicate when it lies before what is
+                // acknowledged, or within the second block (RFC 2883, section 4).
+                let within_second = blocks.get(1).is_some_and(|second| {
+                    let (start, end) = wide(*second);
+                    start <= left as i64 && right as i64 <= end
+                });
+                if right <= ack || within_second {
+                    // Too old to be about anything this connection still knows of.
+                    if left + conn.snd.max_wnd.max(1) >= una {
+                        reports.duplicate = Some((left, right));
+                    }
+                    continue;
+                }
+            }
+            if right > una {
+                reports.blocks.push((left.max(una), right));
+            }
+        }
+        reports
+    }
+}
+
+/// Tells the congestion control of every stretch that has come to count as lost. Returns
+/// how many bytes that was.
+fn report_lost(conn: &mut Tcb, now: Instant, dropped: &mut Vec<Dropped>, flight: (u64, u64)) -> u64 {
+    let mut bytes = 0;
+    let clamp = |value: u64| value.min(u64::from(u32::MAX)) as u32;
+    for stretch in dropped.drain(..) {
+        conn.snd.rate.lost += stretch.bytes;
+        bytes += stretch.bytes;
+        let lost =
+            Lost { bytes: clamp(stretch.bytes), tx_in_flight: stretch.stamp.in_flight, lost_since: clamp(conn.snd.rate.lost - stretch.stamp.lost), app_limited: stretch.stamp.app_limited };
+        let view = conn.view(flight);
+        conn.snd.cc.on_lost(now, &lost, &view);
+    }
+    conn.counted.bytes_lost += bytes;
+    bytes
+}
+
+/// How long data that was sent before something that has arrived is given to arrive itself,
+/// on top of a round trip (RFC 8985, section 6.2, step 4).
+fn reorder_window(conn: &mut Tcb, duplicate_reported: bool) -> Duration {
+    let (una, nxt) = (conn.snd.una, conn.snd.nxt);
+    let sacked = conn.snd.records.sacked;
+    let threshold = u64::from(DUP_THRESH - 1) * u64::from(conn.snd.mss);
+    let dupacks = conn.snd.dupacks;
+    let loss = &mut conn.snd.loss;
+    if loss.dsack_round.is_some_and(|round| una >= round) {
+        loss.dsack_round = None;
+    }
+    if loss.dsack_round.is_none() && duplicate_reported {
+        // The peer has had something twice: what was taken for lost may only have been
+        // late. For a round trip, and once for each, the window widens by a quarter of the
+        // smallest round-trip time.
+        loss.dsack_round = Some(nxt);
+        loss.reorder_mult = loss.reorder_mult.saturating_add(1);
+        loss.reorder_persist = REORDER_PERSIST;
+    }
+    if !loss.reordering_seen && (matches!(loss.phase, Phase::Recovery | Phase::Loss) || sacked > threshold || dupacks >= DUP_THRESH) {
+        return Duration::ZERO;
+    }
+    let quarter = conn.snd.rtt.min().unwrap_or_default() / 4;
+    let window = quarter.saturating_mul(loss.reorder_mult);
+    conn.snd.rtt.smoothed().map_or(window, |srtt| window.min(srtt))
+}
+
+/// Counts as lost what was sent long enough before something that has arrived (RFC 8985,
+/// section 6.2, step 5), and sets the timer for what has a little time left.
+fn detect(conn: &mut Tcb, now: Instant, duplicate_reported: bool, dropped: &mut Vec<Dropped>) {
+    let Some(rack) = conn.snd.loss.rack else { return };
+    let wait = conn.snd.loss.rack_rtt + reorder_window(conn, duplicate_reported);
+    match conn.snd.records.detect(rack, wait, now, dropped) {
+        Some(left) => {
+            conn.timers.retransmit = Some(now + left);
+            conn.snd.loss.wait = Wait::Reorder;
+        }
+        None if conn.snd.loss.wait == Wait::Reorder => conn.timers.retransmit = None,
+        None => {}
+    }
+}
+
+/// Starts the repair of a loss: the congestion control reduces its window.
+fn enter_recovery(conn: &mut Tcb, now: Instant, flight: (u64, u64), event: CongestionEvent) {
+    let nxt = conn.snd.nxt;
+    let loss = &mut conn.snd.loss;
+    loss.phase = Phase::Recovery;
+    loss.reduced = true;
+    loss.high = nxt;
+    loss.probe_end = None;
+    conn.counted.recoveries += 1;
+    let view = conn.view(flight);
+    conn.snd.cc.on_congestion(now, event, &view);
+}
+
+/// Ends a repair: everything that was outstanding when it began is acknowledged.
+fn finish(conn: &mut Tcb, now: Instant) {
+    if std::mem::take(&mut conn.snd.loss.reduced) {
+        conn.snd.cc.on_recovered(now);
+        let loss = &mut conn.snd.loss;
+        if loss.reorder_persist > 0 {
+            loss.reorder_persist -= 1;
+            if loss.reorder_persist == 0 {
+                loss.reorder_mult = 1;
+            }
+        }
+    }
+    let (una, sack) = (conn.snd.una, conn.sack);
+    let loss = &mut conn.snd.loss;
+    // Without reports of what arrived, duplicate acknowledgments of the last byte of the
+    // repair are echoes of it: they start no new one.
+    loss.hold = (!sack && una == loss.high).then_some(una);
+    loss.phase = Phase::Open;
+    loss.reno_sacked = 0;
+    conn.snd.dupacks = 0;
+}
+
+/// What an acknowledgment that is acceptable does to the sending half of a connection: it
+/// takes what it acknowledges and reports out of what is outstanding, measures the round
+/// trip and the rate, finds losses, and tells the congestion control. `ack` is the offset
+/// the segment acknowledges, which may be before what is acknowledged already.
+pub(crate) fn on_ack(context: &mut Context<'_>, conn: &mut Tcb, ack: u64, seg: &Segment, window_changed: bool) {
+    let now = context.now;
+    let mss = u64::from(conn.snd.mss);
+    let clamp = |value: u64| value.min(u64::from(u32::MAX)) as u32;
+    let prior_una = conn.snd.una;
+    let outstanding = conn.snd.nxt - prior_una;
+    let prior_in_flight = conn.in_flight();
+    let prior_lost = conn.snd.rate.lost;
+    let prior_reno = conn.snd.loss.reno_sacked;
+    let flight = (outstanding, (conn.snd.records.sacked + prior_reno).min(outstanding));
+    let advanced = ack > prior_una;
+    let echo = match (conn.ts, seg.options.timestamp) {
+        (Some(_), Some((_, echo))) if echo != 0 => Some(echo),
+        _ => None,
+    };
+    let reports = Reports::of(conn, seg, ack);
+
+    let mut tally = Tally::new(now, echo.map(|echo| (echo, conn.ts_offset)), conn.snd.rtt.min(), conn.snd.loss.fack);
+    let mut data_acked = 0;
+    if advanced {
+        conn.snd.records.acknowledge(ack, &mut tally);
+        let data_before = conn.snd.queue.start();
+        conn.snd.una = ack;
+        conn.snd.queue.acknowledge(&context.inner.memory, ack.min(conn.snd.queue.end()));
+        data_acked = conn.snd.queue.start() - data_before;
+        conn.counted.bytes_acked += data_acked;
+    }
+    if !reports.blocks.is_empty() {
+        let cut = conn.snd.records.bound(conn.record_limit());
+        for (left, right) in &reports.blocks {
+            conn.snd.records.sack((*left).max(conn.snd.una), *right, cut, &mut tally);
+        }
+    }
+
+    // An acknowledgment that acknowledges nothing new while data is outstanding (RFC 5681,
+    // section 2). A peer that reports nothing else tells of data beyond a gap this way: each
+    // one stands for a packet that has left the network.
+    let duplicate = ack == prior_una && seg.len == 0 && !window_changed && outstanding > 0 && !seg.flags.intersects(Flags::SYN | Flags::FIN);
+    let packets = seg.packets.max(1);
+    let (una, nxt) = (conn.snd.una, conn.snd.nxt);
+    if conn.sack {
+        if tally.sacked > 0 {
+            conn.snd.dupacks = conn.snd.dupacks.saturating_add(packets);
+        } else if advanced && conn.snd.records.sacked == 0 {
+            conn.snd.dupacks = 0;
+        }
+    } else {
+        let lost = conn.snd.records.lost;
+        let loss = &mut conn.snd.loss;
+        if duplicate && loss.hold != Some(prior_una) && (loss.phase != Phase::Loss || nxt > loss.high) {
+            conn.snd.dupacks = conn.snd.dupacks.saturating_add(packets);
+            let holes = lost.max(mss).min(outstanding);
+            loss.reno_sacked = (loss.reno_sacked + u64::from(packets) * mss).min(outstanding - holes);
+            tally.delivered = loss.reno_sacked - prior_reno;
+        } else if advanced {
+            conn.snd.dupacks = 0;
+            // The acknowledgment took a hole; the rest of what it acknowledges are packets
+            // that duplicates have told of already.
+            let told = prior_reno.min(tally.acked.saturating_sub(mss));
+            tally.delivered = tally.acked - told;
+            let partial = loss.phase == Phase::Recovery && ack < loss.high;
+            loss.reno_sacked = if partial { (prior_reno - told).min((nxt - una).saturating_sub(mss)) } else { 0 };
+        }
+    }
+
+    // What was delivered is counted before anything is found to be lost: the congestion
+    // control is told of both against the same count.
+    conn.snd.rate.count(now, tally.delivered);
+
+    // The round trip: of data that was sent once, to the microsecond; failing that, of the
+    // timestamp the acknowledgment echoes, to the millisecond.
+    let rtt = tally.rtt.or(tally.sacked_rtt).or_else(|| {
+        let elapsed = conn.timestamp(now).wrapping_sub(echo.filter(|_| advanced)?);
+        (elapsed < 1 << 31).then(|| Duration::from_millis(u64::from(elapsed)))
+    });
+    if let Some(rtt) = rtt {
+        conn.snd.rtt.sample(now, rtt);
+        conn.snd.loss.rtt_since_probe = true;
+    }
+    if advanced {
+        conn.snd.backoff = 0;
+        conn.snd.retries = 0;
+        conn.snd.probes = 0;
+        conn.snd.stalled_since = None;
+        // The timer starts anew for what is still outstanding (RFC 6298, section 5.3).
+        conn.timers.retransmit = None;
+        conn.snd.loss.timer_base = now;
+        conn.snd.loss.no_probe = false;
+        if conn.snd.loss.hold.is_some_and(|hold| una > hold) {
+            conn.snd.loss.hold = None;
+        }
+    }
+
+    // What the peer has had of late (RFC 8985, section 6.2, steps 2 and 3).
+    let loss = &mut conn.snd.loss;
+    if let Some((sent, took)) = tally.rack {
+        loss.rack_rtt = took;
+        if loss.rack.is_none_or(|rack| sent > rack) {
+            loss.rack = Some(sent);
+        }
+    }
+    loss.fack = tally.fack.max(una);
+    if let Some(distance) = tally.reordering {
+        loss.reordering_seen = true;
+        loss.reordering = loss.reordering.max(distance);
+    }
+    if reports.duplicate.is_some() {
+        conn.counted.duplicates_reported += 1;
+    }
+
+    // The answer to a probe (RFC 8985, section 7.4.2).
+    let mut probe_repaired = false;
+    if let Some(end) = loss.probe_end
+        && ack >= end
+    {
+        if !loss.probe_again || reports.duplicate.is_some_and(|(_, right)| right == end) {
+            // New data that arrived, or both copies of old data did: nothing was lost.
+            loss.probe_end = None;
+        } else if ack > end {
+            // The probe filled a hole that nothing else told of.
+            loss.probe_end = None;
+            probe_repaired = true;
+        } else if duplicate && seg.options.sack_blocks().is_empty() {
+            loss.probe_end = None;
+        }
+    }
+
+    let mut dropped = Vec::new();
+    match conn.snd.loss.phase {
+        // A timeout is repaired once everything that was outstanding is acknowledged.
+        Phase::Loss if una >= conn.snd.loss.high => finish(conn, now),
+        Phase::Recovery if advanced => {
+            if una >= conn.snd.loss.high {
+                finish(conn, now);
+            } else if !conn.sack {
+                // The acknowledgment took the first hole and stops at the next (RFC 6582,
+                // section 3.2, step 3).
+                conn.snd.records.lose_first(mss, &mut dropped);
+            }
+        }
+        _ => {}
+    }
+
+    if conn.sack {
+        detect(conn, now, reports.duplicate.is_some(), &mut dropped);
+    } else if matches!(conn.snd.loss.phase, Phase::Open | Phase::Disorder) && conn.snd.dupacks >= DUP_THRESH && conn.snd.records.lost == 0 {
+        // The first packet that is outstanding.
+        conn.snd.records.lose_first(mss, &mut dropped);
+    }
+    report_lost(conn, now, &mut dropped, flight);
+    if matches!(conn.snd.loss.phase, Phase::Open | Phase::Disorder) {
+        if conn.snd.records.lost > 0 {
+            enter_recovery(conn, now, flight, CongestionEvent::Loss);
+        } else {
+            if probe_repaired {
+                // One reduction, for the loss the probe has repaired; there is nothing left
+                // to repair.
+                let view = conn.view(flight);
+                conn.snd.cc.on_congestion(now, CongestionEvent::Loss, &view);
+                conn.snd.cc.on_recovered(now);
+            }
+            let disorder = conn.snd.records.sacked > 0 || conn.snd.loss.reno_sacked > 0;
+            conn.snd.loss.phase = if disorder { Phase::Disorder } else { Phase::Open };
+        }
+    }
+
+    // A SYN and a FIN take a place in the stream each and carry nothing: the congestion
+    // control is told of data.
+    let flags = tally.acked - data_acked;
+    let mut sample = RateSample {
+        delivered: clamp(tally.delivered.saturating_sub(flags)),
+        acked: clamp(data_acked),
+        lost: clamp(conn.snd.rate.lost - prior_lost),
+        packets,
+        rtt,
+        prior_in_flight: clamp(prior_in_flight),
+        ..RateSample::default()
+    };
+    conn.snd.rate.sample(&tally, conn.snd.rtt.min(), &mut sample);
+    conn.snd.pipe_ack.on_ack(now, tally.acked, una, nxt, conn.snd.rtt.smoothed());
+    let view = conn.view(flight);
+    conn.snd.cc.on_ack(now, &sample, &view);
+    if advanced {
+        // The send buffer holds two windows: one that is on its way and one to follow it.
+        let wanted = 2 * u64::from(conn.snd.cc.window());
+        conn.snd.buffer = conn.snd.buffer.max(wanted.min(u64::from(conn.options.send_buffer.1)));
+    }
+    if advanced && conn.send_room() >= conn.snd.buffer / 3 {
+        conn.wake_writer(&mut context.wakers);
+    }
+}
+
+/// The retransmission timer has run out while it waited to probe (RFC 8985, section 7.3).
+pub(crate) fn probe_timeout(conn: &mut Tcb, now: Instant) {
+    let loss = &mut conn.snd.loss;
+    loss.no_probe = true;
+    // Whether or not a probe goes out, the timeout counts from here.
+    loss.timer_base = now;
+    // One probe at a time, and none before a round trip was measured since the last: a
+    // path that has become slower is not answered with probes.
+    if loss.probe_end.is_none() && loss.rtt_since_probe {
+        loss.probe_due = true;
+    }
+}
+
+/// The retransmission timer has run out while it waited for data that may have been late:
+/// by now it counts as lost.
+pub(crate) fn reorder_timeout(context: &mut Context<'_>, conn: &mut Tcb) {
+    let now = context.now;
+    let flight = conn.flight();
+    conn.snd.loss.wait = Wait::Timeout;
+    let mut dropped = Vec::new();
+    detect(conn, now, false, &mut dropped);
+    report_lost(conn, now, &mut dropped, flight);
+    if matches!(conn.snd.loss.phase, Phase::Open | Phase::Disorder) && conn.snd.records.lost > 0 {
+        enter_recovery(conn, now, flight, CongestionEvent::Loss);
+    }
+}
+
+/// What a retransmission timeout does to what is outstanding (RFC 6298, section 5; RFC
+/// 8985, section 6.3). `first` says that this is not one more timeout in a row.
+pub(crate) fn on_timeout(context: &mut Context<'_>, conn: &mut Tcb, first: bool) {
+    let now = context.now;
+    let nxt = conn.snd.nxt;
+    // A handshake has nothing in flight to halve: its timeout halves the window the
+    // connection would have started with.
+    let flight = if conn.is_synchronized() { conn.flight() } else { (u64::from(conn.snd.cc.window()), 0) };
+    // With reports of what arrived, only what has had its time counts as lost; without,
+    // everything does.
+    let wait = if !conn.sack {
+        None
+    } else if conn.snd.loss.rack.is_some() {
+        Some(conn.snd.loss.rack_rtt + reorder_window(conn, false))
+    } else {
+        Some(Duration::MAX)
+    };
+    let mut dropped = Vec::new();
+    conn.snd.records.lose_on_timeout(wait, now, &mut dropped);
+    report_lost(conn, now, &mut dropped, flight);
+    let loss = &mut conn.snd.loss;
+    loss.phase = Phase::Loss;
+    loss.high = nxt;
+    loss.reno_sacked = 0;
+    loss.hold = None;
+    loss.probe_end = None;
+    loss.probe_due = false;
+    loss.wait = Wait::Timeout;
+    loss.timer_base = now;
+    if first {
+        loss.reduced = true;
+    }
+    let view = conn.view(flight);
+    conn.snd.cc.on_congestion(now, CongestionEvent::Timeout { repeated: !first }, &view);
+}
+
+/// Makes everything that is outstanding go out again with the next output, for a reason
+/// that says nothing about congestion: a handshake whose other end has not seen this end's
+/// part of it. The window stays as it is.
+pub(crate) fn send_again(conn: &mut Tcb, now: Instant) {
+    let mut dropped = Vec::new();
+    conn.snd.records.lose_on_timeout(None, now, &mut dropped);
+    resend_without_reduction(conn);
+}
+
+/// Puts the connection into the repair of what its records count as lost, with nothing
+/// said to the congestion control: until everything that is outstanding now is
+/// acknowledged, what counts as lost goes again and starts no reduction.
+fn resend_without_reduction(conn: &mut Tcb) {
+    let nxt = conn.snd.nxt;
+    let loss = &mut conn.snd.loss;
+    loss.phase = Phase::Loss;
+    loss.high = nxt;
+    loss.probe_end = None;
+}
+
+/// How long after sending the connection probes for the loss of the end of a flight (RFC
+/// 8985, section 7.2), if it is to probe at all.
+pub(crate) fn probe_after(conn: &Tcb) -> Option<Duration> {
+    let loss = &conn.snd.loss;
+    let fits = conn.sack && conn.is_synchronized() && loss.phase == Phase::Open && conn.snd.records.sacked == 0;
+    if !fits || loss.probe_end.is_some() || loss.no_probe || conn.snd.backoff > 0 {
+        return None;
+    }
+    Some(match conn.snd.rtt.smoothed() {
+        Some(srtt) => srtt * 2 + if conn.in_flight() <= u64::from(conn.snd.mss) { MAX_ACK_DELAY } else { PROBE_SLACK },
+        None => FIRST_PROBE,
+    })
+}

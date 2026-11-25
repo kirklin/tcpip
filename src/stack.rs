@@ -1,8 +1,10 @@
 //! The stack: its configuration, which is replaced whole whenever it changes, and the state
 //! that everything else hangs on.
 
-use std::hash::BuildHasher;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::hash::BuildHasher;
+use std::net::SocketAddr;
+use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError};
 
 use hashbrown::HashMap;
@@ -10,13 +12,19 @@ use hashbrown::HashMap;
 use crate::address::Prefix;
 use crate::buffer::{Memory, Pool};
 use crate::error::{Error, Result};
-use crate::ip;
 use crate::ip::route::{Hop, Routes};
+use crate::ip::{self, Context};
 use crate::port::{Port, PortState};
 use crate::random::{Key, Keys, Numbers};
+use crate::socket::tcp::{Connect, TcpListener};
 use crate::stats::{Counters, Stats, Traffic};
-use crate::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{Mutex, RwLock};
+use crate::tcp::listen::{ListenOptions, Listeners, Local};
+use crate::tcp::output::ResetLimiter;
+use crate::tcp::ports::Ports;
+use crate::tcp::shard::{Alarm, ConnId, ShardCell};
+use crate::tcp::{TcpOptions, Tuple, demux};
 use crate::time::Instant;
 
 /// The interface that packets between local addresses pass through.
@@ -188,15 +196,75 @@ impl Config {
 #[derive(Clone)]
 pub struct Builder {
     seed: [u8; 32],
+    shards: usize,
+    connections: usize,
+    let_go: usize,
+    clock: Option<Clock>,
 }
 
 impl std::fmt::Debug for Builder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Builder").finish_non_exhaustive()
+        f.debug_struct("Builder").field("shards", &self.shards).field("connections", &self.connections).finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Clock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Clock").field(&self.now()).finish()
+    }
+}
+
+/// Where a stack reads the time when nobody hands it in: when an application calls one of
+/// its sockets.
+///
+/// A stack without a clock takes the latest moment that a call of [`Port::input`],
+/// [`Port::output`] or [`Stack::advance`] has named, which is what a simulation wants: time
+/// moves only when the simulation says so. A stack that is driven by real devices gets a
+/// clock, so that a write after a long silence is not taken to have happened when the
+/// silence began.
+#[derive(Clone)]
+pub struct Clock(Arc<dyn Fn() -> Instant + Send + Sync>);
+
+impl Clock {
+    /// A clock that reads the time with `read`. The time it reads never goes back.
+    pub fn new(read: impl Fn() -> Instant + Send + Sync + 'static) -> Clock {
+        Clock(Arc::new(read))
+    }
+
+    /// The clock of the machine: it starts at zero now and counts on steadily.
+    pub fn real() -> Clock {
+        let start = std::time::Instant::now();
+        Clock::new(move || Instant::from_nanos(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)))
+    }
+
+    /// What time it is.
+    pub fn now(&self) -> Instant {
+        (self.0)()
     }
 }
 
 impl Builder {
+    /// Where the stack reads the time when an application calls one of its sockets. Unless
+    /// set, it takes the latest moment that was handed in.
+    pub fn clock(mut self, clock: Clock) -> Builder {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// How many connections the stack may have at a time; 262,144 unless set. A SYN that
+    /// would open one more is dropped.
+    pub fn max_connections(mut self, connections: usize) -> Builder {
+        self.connections = connections;
+        self
+    }
+
+    /// How many connections may go on closing after their applications have let go of them;
+    /// 16,384 unless set. Beyond that, the ones that were let go of first are reset.
+    pub fn max_closed_connections(mut self, connections: usize) -> Builder {
+        self.let_go = connections;
+        self
+    }
+
     /// What every random choice of the stack derives from. A stack that faces a network needs a
     /// seed that nobody else knows; a simulation gives the same seed to get the same run.
     pub fn seed(mut self, seed: [u8; 32]) -> Builder {
@@ -204,12 +272,21 @@ impl Builder {
         self
     }
 
+    /// Into how many parts, each with a lock of its own, the connections are divided; 64
+    /// unless set.
+    pub fn shards(mut self, shards: usize) -> Builder {
+        self.shards = shards;
+        self
+    }
+
     /// The stack, at the moment `now`.
     pub fn build(self, now: Instant) -> Stack {
+        assert!(self.shards > 0, "a stack has at least one shard");
         let keys = Keys::new(self.seed);
         let mut numbers = Numbers::new(self.seed);
         let identifications = (0..IDENTIFICATIONS).map(|_| AtomicU32::new(numbers.next_u32())).collect();
         let config = Config::new(&keys);
+        let alarm = Arc::new(Alarm::default());
         Stack {
             inner: Arc::new(Inner {
                 pool: Pool::new(),
@@ -219,6 +296,16 @@ impl Builder {
                 config: RwLock::new(Arc::new(config)),
                 writer: Mutex::new(()),
                 identifications,
+                shards: (0..self.shards).map(|_| ShardCell::new(keys.tables, now, alarm.clone())).collect(),
+                alarm,
+                listeners: Listeners::new(keys.tables),
+                ports: Mutex::new(Ports::new()),
+                connections: AtomicUsize::new(0),
+                limits: Limits { connections: self.connections, let_go: self.let_go },
+                let_go: Mutex::new(BTreeMap::new()),
+                let_go_order: AtomicU64::new(0),
+                resets: Mutex::new(ResetLimiter::new(now)),
+                clock: self.clock,
                 keys,
             }),
         }
@@ -241,6 +328,32 @@ pub(crate) struct Inner {
     writer: Mutex<()>,
     /// Counters for the identifications of IPv4 packets, chosen by destination.
     identifications: Box<[AtomicU32]>,
+    /// The connections, in parts that each have a lock of their own.
+    pub shards: Box<[ShardCell]>,
+    pub listeners: Listeners,
+    /// The choice of ports for connections the stack opens. Whoever holds this lock may take
+    /// the lock of a shard, never the other way round.
+    pub ports: Mutex<Ports>,
+    /// How many connections there are.
+    pub connections: AtomicUsize,
+    pub limits: Limits,
+    pub resets: Mutex<ResetLimiter>,
+    /// The connections that their applications have let go of and that have not ended yet,
+    /// in the order they were let go of: where each lives.
+    pub let_go: Mutex<BTreeMap<u64, (u32, ConnId)>>,
+    /// Counts the connections that applications let go of.
+    pub let_go_order: AtomicU64,
+    clock: Option<Clock>,
+    /// Those who wait for the timers of the stack.
+    alarm: Arc<Alarm>,
+}
+
+/// How many of each thing a stack may have.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    pub connections: usize,
+    /// How many connections may go on closing after their applications have let go of them.
+    pub let_go: usize,
 }
 
 impl Inner {
@@ -265,9 +378,23 @@ impl Inner {
         Instant::from_nanos(self.now.load(Ordering::Relaxed))
     }
 
+    /// What time it is for a call that names no moment: what the clock of the stack reads,
+    /// or the latest moment a caller has named when the stack has no clock.
+    pub fn time(&self) -> Instant {
+        match &self.clock {
+            Some(clock) => self.see(clock.now()),
+            None => self.now(),
+        }
+    }
+
     /// Takes note of the moment a caller names; time does not go back.
     pub fn see(&self, now: Instant) -> Instant {
         Instant::from_nanos(self.now.fetch_max(now.as_nanos(), Ordering::Relaxed).max(now.as_nanos()))
+    }
+
+    /// Which shard the connection between two ends lives in.
+    pub fn shard_of(&self, tuple: &Tuple) -> usize {
+        (self.keys.tables.hash_one(tuple) % self.shards.len() as u64) as usize
     }
 
     /// The next identification for an IPv4 packet from `src` to `dst` that routers may
@@ -278,7 +405,7 @@ impl Inner {
     }
 }
 
-/// An IP stack. A handle: clones are the same stack, and every method takes `&self`.
+/// A TCP/IP stack. A handle: clones are the same stack, and every method takes `&self`.
 #[derive(Clone)]
 pub struct Stack {
     pub(crate) inner: Arc<Inner>,
@@ -292,9 +419,9 @@ impl std::fmt::Debug for Stack {
 }
 
 impl Stack {
-    /// A stack with a seed of zeros, to be changed before it is built.
+    /// A stack with a seed of zeros and 64 shards, to be changed before it is built.
     pub fn builder() -> Builder {
-        Builder { seed: [0; 32] }
+        Builder { seed: [0; 32], shards: 64, connections: 262_144, let_go: 16_384, clock: None }
     }
 
     /// Adds an interface.
@@ -356,9 +483,65 @@ impl Stack {
         self.inner.now()
     }
 
+    /// Asks for `waker` to be woken the next time [`Stack::next_timer`] moves to an earlier
+    /// moment, as it does when an application's call sets a timer. Whoever sleeps until the
+    /// next timer calls this before it reads the timer, and reads it again when it is woken.
+    pub fn watch_timer(&self, waker: &std::task::Waker) {
+        self.inner.alarm.watch(waker);
+    }
+
+    /// The clock the stack was built with, if it was built with one.
+    pub fn clock(&self) -> Option<Clock> {
+        self.inner.clock.clone()
+    }
+
     /// Whether `other` is a handle of this same stack.
     pub fn same(&self, other: &Stack) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// The earliest moment at which the stack has something to do on its own, if there is one.
+    /// The caller calls [`Stack::advance`] then.
+    pub fn next_timer(&self) -> Option<Instant> {
+        self.inner.shards.iter().filter_map(ShardCell::next_timer).min()
+    }
+
+    /// Listens for connections to `local`.
+    pub fn tcp_listen(&self, local: Local, options: ListenOptions) -> Result<TcpListener> {
+        TcpListener::bind(self, local, options)
+    }
+
+    /// Opens a connection to `peer`: from `local`, or from the address that the route to the
+    /// peer gives and a port the stack chooses where `local` leaves them open. The connection
+    /// is being opened from this call on; the future that comes back is ready when the
+    /// handshake is done.
+    pub fn tcp_connect(&self, local: Option<SocketAddr>, peer: SocketAddr, options: TcpOptions) -> Connect {
+        crate::socket::tcp::connect(self, local, peer, options)
+    }
+
+    /// How many connections the stack has, the ones that are being opened or closed included.
+    pub fn connection_count(&self) -> usize {
+        self.inner.connections.load(Ordering::Relaxed)
+    }
+
+    /// The connections of the stack, each with its two ends and what it knows about itself:
+    /// those that are being opened or closed, and those that have ended and that their
+    /// applications still hold. The list is put together shard by shard, so that it shows
+    /// each connection as it was at some moment of the call.
+    pub fn connections(&self) -> Vec<Connection> {
+        let mut connections = Vec::with_capacity(self.connection_count());
+        for shard in &self.inner.shards {
+            let shard = shard.lock();
+            connections.extend(shard.each().map(|conn| Connection { local: conn.tuple.local, remote: conn.tuple.remote, info: conn.info() }));
+        }
+        connections
+    }
+
+    /// Does what has come due by `now`.
+    pub fn advance(&self, now: Instant) {
+        let mut context = Context::new(&self.inner, now);
+        demux::expire(&mut context);
+        context.finish();
     }
 
     /// The counters of the stack.
@@ -412,6 +595,17 @@ pub(crate) fn remove_address(inner: &Inner, id: u32, addr: IpAddr) -> Result<()>
         iface.addresses.retain(|prefix| prefix.addr() != addr);
         if iface.addresses.len() == before { Err(Error::AddressNotAvailable) } else { Ok(()) }
     })
+}
+
+/// A connection as [`Stack::connections`] lists it.
+#[derive(Clone, Debug)]
+pub struct Connection {
+    /// The end of the connection at the stack.
+    pub local: SocketAddr,
+    /// The end of the connection at the peer.
+    pub remote: SocketAddr,
+    /// What the connection knows about itself.
+    pub info: crate::tcp::Info,
 }
 
 /// An interface of a stack.

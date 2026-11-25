@@ -48,6 +48,11 @@ impl std::fmt::Debug for Key {
 enum Stream {
     Numbers = 0,
     Tables = 1,
+    Sequence = 2,
+    Timestamp = 3,
+    PortOffset = 4,
+    PortStep = 5,
+    FlowLabel = 6,
     Fragment = 7,
 }
 
@@ -56,6 +61,16 @@ enum Stream {
 pub struct Keys {
     /// Hash tables.
     pub tables: Key,
+    /// Initial sequence numbers.
+    pub sequence: Key,
+    /// The offsets of the timestamp clocks of connections.
+    pub timestamp: Key,
+    /// Where the search for an ephemeral port starts.
+    pub port_offset: Key,
+    /// How far the search for an ephemeral port moves on between destinations.
+    pub port_step: Key,
+    /// IPv6 flow labels.
+    pub flow_label: Key,
     /// Fragment identifications.
     pub fragment: Key,
 }
@@ -77,6 +92,11 @@ impl Keys {
     pub fn new(seed: [u8; 32]) -> Keys {
         Keys {
             tables: key(seed, Stream::Tables),
+            sequence: key(seed, Stream::Sequence),
+            timestamp: key(seed, Stream::Timestamp),
+            port_offset: key(seed, Stream::PortOffset),
+            port_step: key(seed, Stream::PortStep),
+            flow_label: key(seed, Stream::FlowLabel),
             fragment: key(seed, Stream::Fragment),
         }
     }
@@ -139,7 +159,7 @@ mod tests {
     #[test]
     fn a_seed_gives_the_same_keys_and_numbers_every_time() {
         let (first, again) = (Keys::new([7; 32]), Keys::new([7; 32]));
-        assert_eq!(first.tables.hash(b"flow"), again.tables.hash(b"flow"));
+        assert_eq!(first.sequence.hash(b"flow"), again.sequence.hash(b"flow"));
         let (mut numbers, mut same) = (Numbers::new([7; 32]), Numbers::new([7; 32]));
         let drawn: Vec<u64> = (0..16).map(|_| numbers.next_u64()).collect();
         assert_eq!(drawn, (0..16).map(|_| same.next_u64()).collect::<Vec<_>>());
@@ -150,7 +170,7 @@ mod tests {
     #[test]
     fn every_use_of_a_seed_has_a_key_of_its_own() {
         let keys = Keys::new([1; 32]);
-        let all = [keys.tables, keys.fragment];
+        let all = [keys.tables, keys.sequence, keys.timestamp, keys.port_offset, keys.port_step, keys.flow_label, keys.fragment];
         let hashes: HashSet<u64> = all.iter().map(|key| key.hash(b"the same bytes")).collect();
         assert_eq!(hashes.len(), all.len());
     }

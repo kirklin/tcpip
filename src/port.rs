@@ -13,6 +13,7 @@ use crate::ip::{self, Context};
 use crate::stack::{IfaceState, Stack};
 use crate::sync::Mutex;
 use crate::sync::atomic::{AtomicUsize, Ordering};
+use crate::tcp::demux::Batch;
 use crate::time::Instant;
 
 /// How many packets [`Port::output`] hands over at a time.
@@ -160,14 +161,21 @@ impl Port {
     }
 
     /// Hands the stack a batch of frames that the device has read, at the moment `now`.
-    /// Everything they lead to happens before the call returns: what the stack answers waits
-    /// in the output queues of the ports it leaves through.
+    /// Everything they lead to happens before the call returns: connections take their
+    /// segments and answer, and what is to be sent waits in the output queues of the ports it
+    /// leaves through.
     pub fn input<'a>(&self, now: Instant, frames: impl IntoIterator<Item = Received<'a>>) {
         let mut context = Context::new(&self.stack.inner, now);
         let Some(iface) = context.config.interface(self.interface).cloned() else { return };
-        for frame in frames {
-            ip::input_frame(&mut context, &iface, self.index, &frame);
+        // The frames stay where they are until the batch is done with them: what the batch
+        // keeps of a frame that was lent is copied at the end, in one go.
+        let frames: Vec<Received<'a>> = frames.into_iter().collect();
+        let mut batch = Batch::new();
+        for frame in &frames {
+            ip::input_frame(&mut context, &iface, self.index, frame, &mut batch);
         }
+        batch.run(&mut context);
+        drop(frames);
         context.finish();
     }
 

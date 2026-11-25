@@ -47,10 +47,26 @@ reasons! {
     TooBig,
     /// The output queue of the port is full.
     QueueFull,
+    /// The receive buffer of the connection is full.
+    ReceiveBuffer,
     /// The ICMP message is one the stack does not act on.
     IcmpIgnored,
     /// The packet is a fragment, which the stack does not put together.
     Reassembly,
+    /// The segment belongs to no connection.
+    NoConnection,
+    /// Everything the segment takes of the sequence space, its data or its FIN, has arrived
+    /// before: its peer sent it again.
+    Duplicate,
+    /// The segment lies outside what the connection takes: behind its window, before it without
+    /// data or a FIN, or older than its timestamps allow.
+    OutOfWindow,
+    /// The segment does not fit the state of the connection.
+    State,
+    /// The stack has as many connections as it may have.
+    ConnectionLimit,
+    /// As many connections wait for their handshake or for the application as may wait.
+    Backlog,
 }
 
 /// The counters of the traffic of an interface or of the whole stack.
@@ -73,6 +89,43 @@ pub struct Traffic {
     pub tx_packets: u64,
     /// Bytes handed to devices.
     pub tx_bytes: u64,
+}
+
+/// What TCP has counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpCounts {
+    /// Packets with a TCP segment that arrived for the stack.
+    pub packets_received: u64,
+    /// Segments handed to connections.
+    pub segments_received: u64,
+    /// Segments sent, each as often as it was sent.
+    pub segments_sent: u64,
+    /// Of those, the ones with data that had been sent before.
+    pub segments_sent_again: u64,
+    /// Connections the stack opened.
+    pub connections_opened: u64,
+    /// Connections that peers opened and listeners took.
+    pub connections_accepted: u64,
+    /// Segments with a reset that the stack sent.
+    pub resets_sent: u64,
+    /// Connections that a reset of the peer ended.
+    pub resets_received: u64,
+    /// Retransmission timers that ran out.
+    pub timeouts: u64,
+}
+
+/// The counters of TCP.
+#[derive(Debug, Default)]
+pub(crate) struct TcpCounters {
+    pub packets_received: AtomicU64,
+    pub segments_received: AtomicU64,
+    pub segments_sent: AtomicU64,
+    pub segments_sent_again: AtomicU64,
+    pub connections_opened: AtomicU64,
+    pub connections_accepted: AtomicU64,
+    pub resets_sent: AtomicU64,
+    pub resets_received: AtomicU64,
+    pub timeouts: AtomicU64,
 }
 
 /// What the IP layer has counted.
@@ -117,6 +170,7 @@ pub struct Stats {
     pub(crate) total: Counters,
     pub(crate) ip: IpCounters,
     pub(crate) icmp: IcmpCounters,
+    pub(crate) tcp: TcpCounters,
 }
 
 impl Default for Stats {
@@ -126,6 +180,7 @@ impl Default for Stats {
             total: Counters::default(),
             ip: IpCounters::default(),
             icmp: IcmpCounters::default(),
+            tcp: TcpCounters::default(),
         }
     }
 }
@@ -172,6 +227,22 @@ impl Stats {
         IcmpCounts {
             received: read(&self.icmp.received),
             echoes_answered: read(&self.icmp.echoes_answered),
+        }
+    }
+
+    /// What TCP has counted.
+    pub fn tcp(&self) -> TcpCounts {
+        let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        TcpCounts {
+            packets_received: read(&self.tcp.packets_received),
+            segments_received: read(&self.tcp.segments_received),
+            segments_sent: read(&self.tcp.segments_sent),
+            segments_sent_again: read(&self.tcp.segments_sent_again),
+            connections_opened: read(&self.tcp.connections_opened),
+            connections_accepted: read(&self.tcp.connections_accepted),
+            resets_sent: read(&self.tcp.resets_sent),
+            resets_received: read(&self.tcp.resets_received),
+            timeouts: read(&self.tcp.timeouts),
         }
     }
 }

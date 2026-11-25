@@ -1,0 +1,295 @@
+//! From packets to connections: the segments of a batch are read and checked without any
+//! lock, then handed to their connections shard by shard.
+
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+
+use smallvec::SmallVec;
+use xtun_wire::checksum::Sum;
+
+use super::conn::{LINGER, Tcb, flow_label, initial_sequence, timestamp_offset};
+use super::input::{self, Segment, negotiate};
+use super::recv::Chunks;
+use super::seq::before;
+use super::shard::{ConnId, Shard, Timer};
+use super::{State, Tuple, output};
+use crate::buffer::{Chunk, Packer, Pool};
+use crate::ip::{self, Context, Local, Origin, Packet};
+use crate::stats::DropReason;
+use crate::wire::tcp::{self, Flags, Options};
+
+/// The payload of a packet that is still where the packet lies.
+struct Piece<'a> {
+    /// The bytes, to be copied into blocks of the pool.
+    lent: &'a [u8],
+    /// The sum of the pseudo header and the TCP header, when the checksum is still to be
+    /// checked: the payload is summed while it is copied.
+    sum: Option<Sum>,
+}
+
+/// A segment of a batch.
+struct Entry<'a> {
+    segment: Segment,
+    /// The payload that is still to be copied.
+    piece: Option<Piece<'a>>,
+}
+
+/// The TCP segments of a batch of frames, whose payloads are copied in one go.
+#[derive(Default)]
+pub(crate) struct Batch<'a> {
+    entries: Vec<Entry<'a>>,
+    /// How many bytes of payload are to be copied.
+    lent: usize,
+}
+
+impl<'a> Batch<'a> {
+    pub fn new() -> Batch<'a> {
+        Batch { entries: Vec::new(), lent: 0 }
+    }
+
+    /// Takes the TCP segment of a packet for the stack.
+    pub fn push(&mut self, context: &mut Context<'_>, packet: &Packet<'a>) {
+        // TCP is between two hosts: a segment that went to many is nobody's (RFC 9293, section
+        // 3.10.7).
+        if !matches!(packet.local, Local::Unicast | Local::Any) || packet.src.is_multicast() {
+            return context.dropped(DropReason::NotLocal);
+        }
+        let bytes = packet.payload();
+        let Ok(header) = tcp::Header::parse(bytes) else {
+            return context.dropped(DropReason::TransportHeader);
+        };
+        if header.src_port == 0 || header.dst_port == 0 {
+            return context.dropped(DropReason::TransportHeader);
+        }
+        context.inner.stats.tcp.packets_received.fetch_add(1, Ordering::Relaxed);
+        let data = &bytes[header.header_len..];
+        let packets = match packet.gso {
+            Some(gso) if gso.segment_size > 0 => data.len().div_ceil(usize::from(gso.segment_size)).max(1) as u32,
+            _ => 1,
+        };
+        let segment = Segment {
+            tuple: Tuple { local: SocketAddr::new(packet.dst, header.dst_port), remote: SocketAddr::new(packet.src, header.src_port) },
+            seq: header.seq,
+            ack: header.ack,
+            flags: header.flags,
+            window: header.window,
+            options: Options::parse(&bytes[tcp::HEADER_LEN..header.header_len]),
+            payload: Chunks::new(),
+            len: data.len() as u64,
+            packets,
+            tos: packet.tos,
+            interface: packet.iface.id,
+            port: packet.port,
+        };
+        let pseudo = || packet.pseudo(bytes.len());
+        // Memory that was handed over is kept as it is, unless a copy would keep much less.
+        let handed = match &packet.origin {
+            Origin::Handed { bytes: owner, memory } if !data.is_empty() && !Pool::worth_copying(packet.data.len(), *memory) => {
+                if packet.unverified() && pseudo().bytes(bytes).fold() != 0xffff {
+                    return context.dropped(DropReason::TransportChecksum);
+                }
+                Some(Chunk::share(owner.slice_ref(data), *memory, data.len()))
+            }
+            _ => None,
+        };
+        let sum = match handed {
+            Some(_) => None,
+            None => {
+                let sum = packet.unverified().then(|| pseudo().bytes(&bytes[..header.header_len]));
+                if data.is_empty() && sum.is_some_and(|sum| sum.fold() != 0xffff) {
+                    return context.dropped(DropReason::TransportChecksum);
+                }
+                sum.filter(|_| !data.is_empty())
+            }
+        };
+        let mut entry = Entry { segment, piece: None };
+        match handed {
+            Some(chunk) => entry.segment.payload.push(chunk),
+            None if data.is_empty() => {}
+            None => {
+                self.lent += data.len();
+                entry.piece = Some(Piece { lent: data, sum });
+            }
+        }
+        self.entries.push(entry);
+    }
+
+    /// Copies what has to be copied, checks what is still to be checked, and hands the
+    /// segments to their connections.
+    pub fn run(self, context: &mut Context<'_>) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut segments = Vec::with_capacity(self.entries.len());
+        let mut packer = Packer::new(&context.inner.pool, self.lent);
+        let mut packed = Vec::new();
+        for piece in self.entries.iter().filter_map(|entry| entry.piece.as_ref()) {
+            packed.push(packer.put(piece.lent));
+        }
+        let blocks = packer.finish();
+        let mut packed = packed.into_iter();
+        for entry in self.entries {
+            let mut segment = entry.segment;
+            if let Some(piece) = entry.piece {
+                let (place, sum) = packed.next().expect("every piece was copied");
+                if piece.sum.is_some_and(|header| header.combine(sum).fold() != 0xffff) {
+                    context.dropped(DropReason::TransportChecksum);
+                    continue;
+                }
+                blocks.take_into(place, &mut |chunk| segment.payload.push(chunk));
+            }
+            segments.push(segment);
+        }
+        context.inner.stats.tcp.segments_received.fetch_add(segments.len() as u64, Ordering::Relaxed);
+        dispatch(context, segments);
+    }
+}
+
+/// Hands segments to their connections: every shard is locked once, takes all its segments in
+/// the order they came, and then lets every connection they touched send once.
+fn dispatch(context: &mut Context<'_>, segments: Vec<Segment>) {
+    let mut placed: Vec<(usize, Segment)> = segments.into_iter().map(|segment| (context.inner.shard_of(&segment.tuple), segment)).collect();
+    // Segments of one shard stay in the order they came in.
+    placed.sort_by_key(|(shard, _)| *shard);
+    let mut placed = placed.into_iter().peekable();
+    while let Some((index, _)) = placed.peek() {
+        let index = *index;
+        let mut shard = context.shard(index);
+        let mut touched: SmallVec<[ConnId; 8]> = SmallVec::new();
+        while let Some((_, segment)) = placed.next_if(|(shard, _)| *shard == index) {
+            deliver(context, &mut shard, index, segment, &mut touched);
+        }
+        for id in touched {
+            if let Some(conn) = shard.take(id) {
+                shard.settle(context, conn);
+            }
+        }
+    }
+}
+
+/// Hands one segment to the connection it belongs to, or to whatever takes segments that
+/// belong to none.
+fn deliver(context: &mut Context<'_>, shard: &mut Shard, index: usize, segment: Segment, touched: &mut SmallVec<[ConnId; 8]>) {
+    if let Some(id) = shard.table.get(&segment.tuple).copied() {
+        let Some(mut conn) = shard.take(id) else { return };
+        input::segment(context, &mut conn, segment);
+        shard.put(conn);
+        if !touched.contains(&id) {
+            touched.push(id);
+        }
+        return;
+    }
+    if shard.timewait.contains_key(&segment.tuple) && !lingering(context, shard, &segment) {
+        return;
+    }
+    if let Some(id) = open(context, shard, index, segment) {
+        touched.push(id);
+    }
+}
+
+/// A segment for a connection that has closed and lingers (RFC 9293, section 3.10.7.4, the
+/// TIME-WAIT state). Returns whether the segment is a SYN that opens a new connection in
+/// place of the old one (RFC 6191).
+fn lingering(context: &mut Context<'_>, shard: &mut Shard, segment: &Segment) -> bool {
+    let record = shard.timewait.get_mut(&segment.tuple).expect("the caller has found the record");
+    let flags = segment.flags;
+    if flags.contains(Flags::RST) {
+        // A reset does not end the lingering (RFC 1337).
+        return false;
+    }
+    if flags.contains(Flags::SYN) && !flags.contains(Flags::ACK) {
+        let newer_timestamp = match (record.timestamps, segment.options.timestamp) {
+            (Some((_, recent)), Some((value, _))) => before(recent, value),
+            _ => false,
+        };
+        if before(record.rcv_nxt, segment.seq) || newer_timestamp {
+            shard.timewait.remove(&segment.tuple);
+            return true;
+        }
+    }
+    // Anything else that takes sequence space is acknowledged, and a FIN that is sent again
+    // starts the wait anew.
+    if segment.seq_len() > 0 || segment.seq != record.rcv_nxt {
+        if flags.contains(Flags::FIN) {
+            record.expires = context.now + LINGER;
+        }
+        let (seq, ack, marks) = (record.snd_nxt, record.rcv_nxt, record.marks);
+        output::bare(context, &segment.tuple, seq, ack, Flags::ACK, marks);
+    }
+    false
+}
+
+/// A segment that belongs to no connection: a SYN for a listener opens one, anything else is
+/// answered with a reset (RFC 9293, section 3.10.7.1 and 3.10.7.2).
+fn open(context: &mut Context<'_>, shard: &mut Shard, index: usize, segment: Segment) -> Option<ConnId> {
+    let flags = segment.flags;
+    if flags.contains(Flags::RST) {
+        context.dropped(DropReason::NoConnection);
+        return None;
+    }
+    // A SYN opens a connection.
+    let opens = flags.contains(Flags::SYN) && !flags.contains(Flags::ACK);
+    let listener = if opens { context.inner.listeners.find(segment.tuple.local) } else { None };
+    let Some(listener) = listener else {
+        context.dropped(DropReason::NoConnection);
+        output::refuse(context, &segment);
+        return None;
+    };
+    if context.inner.connections.load(Ordering::Relaxed) >= context.inner.limits.connections {
+        context.dropped(DropReason::ConnectionLimit);
+        return None;
+    }
+    let config = context.config.clone();
+    let Ok(path) = ip::route(&config, segment.tuple.remote.ip(), Some(segment.tuple.local.ip()), None) else {
+        context.dropped(DropReason::NoRoute);
+        return None;
+    };
+    if !listener.admit() {
+        context.dropped(DropReason::Backlog);
+        return None;
+    }
+    context.inner.connections.fetch_add(1, Ordering::Relaxed);
+    context.inner.stats.tcp.connections_accepted.fetch_add(1, Ordering::Relaxed);
+    let keys = &context.inner.keys;
+    let tuple = segment.tuple;
+    let iss = initial_sequence(keys, &tuple, context.now);
+    let mut conn = Box::new(Tcb::new(tuple, State::SynReceived, listener.options.connection.clone(), iss, path.mtu(), context.now));
+    conn.ts_offset = timestamp_offset(keys, &tuple);
+    conn.flow_label = flow_label(keys, &tuple);
+    conn.port = segment.port;
+    conn.path = Some((path, config.version));
+    conn.peer_syn = Some(Box::new((segment.options, segment.interface)));
+    conn.rcv.irs = segment.seq;
+    negotiate(context, &mut conn, &segment.options);
+    // The window of a SYN is not scaled.
+    conn.snd.wnd = u64::from(segment.window);
+    conn.snd.max_wnd = conn.snd.wnd;
+    conn.listener = Some(listener);
+    Some(shard.insert(index as u32, conn))
+}
+
+/// Does what has come due in every shard by the moment of this call.
+pub(crate) fn expire(context: &mut Context<'_>) {
+    for index in 0..context.inner.shards.len() {
+        if context.inner.shards[index].next_timer().is_none_or(|at| at > context.now) {
+            continue;
+        }
+        let mut shard = context.shard(index);
+        let now = context.now;
+        for timer in shard.expire(now) {
+            match timer {
+                Timer::Conn(id, at) => {
+                    let Some(mut conn) = shard.take(id) else { continue };
+                    if conn.wheel_at != Some(at) {
+                        shard.put(conn);
+                        continue;
+                    }
+                    conn.wheel_at = None;
+                    output::expired(context, &mut conn);
+                    shard.settle(context, conn);
+                }
+                Timer::TimeWait(tuple) => shard.linger(&tuple, now),
+            }
+        }
+    }
+}

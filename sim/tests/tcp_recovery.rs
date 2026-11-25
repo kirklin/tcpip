@@ -1,0 +1,521 @@
+//! Loss recovery as the sender of data: RACK-TLP (RFC 8985), duplicate acknowledgments
+//! without SACK (RFC 6582, RFC 3042), proportional rate reduction (RFC 9937), and the
+//! congestion controls.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tcpip::tcp::{Algorithm, Congestion, CongestionEvent, RateSample, Sender};
+use tcpip::wire::tcp::Flags;
+use tcpip::{Instant, ListenOptions, Local, TcpOptions, TcpStream};
+use tcpip_sim::{Peer, Script, now};
+
+const ACK: Flags = Flags::ACK;
+const SYN: Flags = Flags::SYN;
+/// The payload of a segment on these connections.
+const MSS: u32 = 1000;
+
+fn ms(millis: u64) -> Duration {
+    Duration::from_millis(millis)
+}
+
+/// Reno: its window is easy to tell.
+fn reno() -> TcpOptions {
+    TcpOptions { congestion: Algorithm::Reno, ..TcpOptions::default() }
+}
+
+/// A connection the peer has opened, with a round trip of 100 ms, segments of 1000 bytes,
+/// and a peer that reports what it has received if `sack` says so.
+struct Flow {
+    script: Script,
+    peer: Peer,
+    stream: TcpStream,
+    /// The sequence number of the first byte of data of the stack.
+    base: u32,
+    /// When the handshake was done.
+    start: Instant,
+}
+
+impl Flow {
+    fn new(sack: bool, timestamps: bool, options: TcpOptions) -> Flow {
+        let mut script = Script::new();
+        let listener = script.stack.tcp_listen(Local::Port(80), ListenOptions { connection: options, ..ListenOptions::default() }).unwrap();
+        let mut peer = Peer::v4(80);
+        peer.mss = Some(MSS as u16 + if timestamps { 12 } else { 0 });
+        peer.sack = sack;
+        peer.timestamps = timestamps;
+        peer.send(&mut script, SYN, b"");
+        let answer = peer.expect(&mut script);
+        assert_eq!(answer.flags, SYN | ACK);
+        script.sleep(ms(100));
+        peer.send(&mut script, ACK, b"");
+        let stream = now(now(listener.accept()).unwrap().accept()).unwrap();
+        script.listeners.push(listener);
+        script.expect_nothing();
+        let info = stream.info();
+        assert_eq!((info.mss, info.smoothed_rtt, info.rto), (MSS, Some(ms(100)), ms(300)));
+        let (base, start) = (peer.ack, script.now());
+        Flow { script, peer, stream, base, start }
+    }
+
+    /// Writes `segments` segments' worth of data.
+    fn write(&mut self, segments: usize) {
+        self.script.write(&self.stream, &vec![7u8; segments * MSS as usize]);
+    }
+
+    /// The segments with data the stack has sent since the script last looked: where each
+    /// starts in the stream of the stack, in segments, and how long it is.
+    fn sent(&mut self) -> Vec<(u32, usize)> {
+        let mut segments = Vec::new();
+        while self.script.next_sent_pending() {
+            let segment = self.peer.expect(&mut self.script);
+            assert!(!segment.data.is_empty(), "{segment:?}");
+            let offset = segment.seq.wrapping_sub(self.base);
+            assert_eq!(offset % MSS, 0);
+            segments.push((offset / MSS, segment.data.len()));
+        }
+        segments
+    }
+
+    /// The numbers of the full segments the stack has sent since the script last looked.
+    fn sent_numbers(&mut self) -> Vec<u32> {
+        self.sent().into_iter().map(|(number, len)| if len == MSS as usize { number } else { panic!("a segment of {len} bytes") }).collect()
+    }
+
+    /// The peer acknowledges the first `acked` segments, and reports the stretches of
+    /// segments `blocks` as received beyond them; a block that lies before what is
+    /// acknowledged reports a duplicate.
+    fn ack(&mut self, acked: u32, blocks: &[(u32, u32)]) {
+        let mut segment = self.peer.segment(&self.script, ACK, b"");
+        segment.ack = self.base.wrapping_add(acked * MSS);
+        for (index, (left, right)) in blocks.iter().enumerate() {
+            segment.options.sack[index] = (self.base.wrapping_add(left * MSS), self.base.wrapping_add(right * MSS));
+            segment.options.sack_count = index as u8 + 1;
+        }
+        self.script.inject(&segment.build());
+    }
+
+    /// Moves time on to `millis` milliseconds after the handshake.
+    fn at(&mut self, millis: u64) {
+        self.script.run_until(self.start + ms(millis));
+    }
+
+    /// The segments the stack sends between now and `millis` milliseconds after the
+    /// handshake, each with the millisecond it went out in.
+    fn sent_until(&mut self, millis: u64) -> Vec<(u64, u32)> {
+        self.at(millis);
+        let mut segments = Vec::new();
+        while let Some((at, sent)) = self.script.next_sent() {
+            let parsed = sent.parse();
+            let tcpip_sim::packet::Transport::Tcp(segment) = parsed.transport else { panic!("{parsed:?}") };
+            assert_eq!(segment.data.len(), MSS as usize, "{segment:?}");
+            segments.push((at.since(self.start).as_millis() as u64, segment.seq.wrapping_sub(self.base) / MSS));
+        }
+        segments
+    }
+}
+
+// RACK: what was sent before something that has arrived, and has had its time, is lost.
+
+#[test]
+fn three_reports_of_later_data_send_what_is_missing_again_at_once() {
+    let mut flow = Flow::new(true, false, reno());
+    flow.write(10);
+    assert_eq!(flow.sent_numbers(), (0..10).collect::<Vec<_>>(), "the initial window");
+    flow.at(100);
+    // The first segment is lost; the second and the third arrive.
+    flow.ack(0, &[(1, 2)]);
+    flow.ack(0, &[(1, 3)]);
+    assert_eq!(flow.sent(), [], "two reports may be of data that overtook the first segment");
+    assert_eq!(flow.stream.info().recoveries, 0);
+    flow.ack(0, &[(1, 4)]);
+    assert_eq!(flow.sent_numbers(), [0], "the third report: the first segment goes again");
+    let info = flow.stream.info();
+    assert_eq!((info.recoveries, info.bytes_lost, info.bytes_retransmitted, info.timeouts), (1, 1000, 1000, 0));
+    // Half of what was outstanding: the new size of the window.
+    assert_eq!(info.slow_start_threshold, 5000);
+    // The window comes down as data is delivered: nothing more is lost, nothing more goes.
+    for right in 5..=10 {
+        flow.ack(0, &[(1, right)]);
+    }
+    assert_eq!(flow.sent(), []);
+    assert_eq!(flow.stream.info().in_flight, 1000, "the copy of the first segment");
+    flow.ack(10, &[]);
+    let info = flow.stream.info();
+    assert_eq!((info.congestion_window, info.slow_start_threshold, info.in_flight, info.bytes_acked), (5000, 5000, 0, 10_000));
+    assert_eq!((info.recoveries, info.bytes_retransmitted), (1, 1000));
+}
+
+#[test]
+fn one_report_of_later_data_gives_the_missing_segment_a_quarter_of_a_round_trip() {
+    let mut flow = Flow::new(true, false, reno());
+    flow.write(10);
+    flow.sent();
+    flow.at(100);
+    flow.ack(0, &[(1, 2)]);
+    assert_eq!(flow.sent(), []);
+    // The round trip of the segment that arrived, and a quarter of the smallest round trip
+    // on top: 125 ms after the first segment was sent.
+    assert_eq!(flow.sent_until(124), []);
+    assert_eq!(flow.sent_until(125), [(125, 0)]);
+    assert_eq!(flow.stream.info().recoveries, 1);
+    // The timeout for the copy counts from when it was sent.
+    assert_eq!(flow.sent_until(424), []);
+    assert_eq!(flow.sent_until(425), [(425, 0)]);
+    assert_eq!(flow.stream.info().timeouts, 1);
+}
+
+#[test]
+fn data_that_arrives_late_widens_the_time_given_to_later_reports() {
+    let mut flow = Flow::new(true, false, reno());
+    flow.write(3);
+    flow.sent();
+    flow.at(100);
+    // The second segment overtakes the first, which arrives ten milliseconds later.
+    flow.ack(0, &[(1, 2)]);
+    flow.at(110);
+    flow.ack(3, &[]);
+    let info = flow.stream.info();
+    assert_eq!((info.reordering, info.recoveries, info.bytes_retransmitted), (2000, 0, 0));
+    // From now on three reports do not send anything again at once: the missing segment
+    // has a quarter of the smallest round trip to arrive.
+    flow.write(10);
+    assert_eq!(flow.sent_numbers(), (3..13).collect::<Vec<_>>());
+    flow.at(210);
+    flow.ack(3, &[(4, 5)]);
+    flow.ack(3, &[(4, 6)]);
+    flow.ack(3, &[(4, 7)]);
+    assert_eq!(flow.sent(), []);
+    assert_eq!(flow.sent_until(234), []);
+    assert_eq!(flow.sent_until(235), [(235, 3)]);
+}
+
+#[test]
+fn reports_of_later_data_let_new_data_out() {
+    // Limited transmit (RFC 3042): what the peer reports has left the network.
+    let mut flow = Flow::new(true, false, reno());
+    flow.write(12);
+    assert_eq!(flow.sent_numbers().len(), 10);
+    flow.at(100);
+    flow.ack(0, &[(1, 2)]);
+    assert_eq!(flow.sent_numbers(), [10]);
+    flow.ack(0, &[(1, 3)]);
+    assert_eq!(flow.sent_numbers(), [11]);
+}
+
+// TLP: a flight whose end is lost draws no reports; a probe does.
+
+#[test]
+fn the_end_of_a_flight_is_probed_after_two_round_trips() {
+    let mut flow = Flow::new(true, false, reno());
+    flow.write(3);
+    flow.sent();
+    // Nothing comes back. Two round trips and two milliseconds after the last segment the
+    // last one goes again.
+    assert_eq!(flow.sent_until(201), []);
+    assert_eq!(flow.sent_until(202), [(202, 2)]);
+    assert_eq!(flow.stream.info().timeouts, 0);
+    // The answer to the probe reports the last segment: the two before it were sent long
+    // enough before and are lost.
+    flow.at(302);
+    flow.ack(0, &[(2, 3)]);
+    // One segment was delivered: one goes out (RFC 9937, the conservative bound).
+    assert_eq!(flow.sent_numbers(), [0]);
+    let info = flow.stream.info();
+    assert_eq!((info.recoveries, info.bytes_lost), (1, 2000));
+    flow.at(402);
+    flow.ack(1, &[(2, 3)]);
+    assert_eq!(flow.sent_numbers(), [1]);
+    flow.at(502);
+    flow.ack(3, &[]);
+    assert_eq!(flow.stream.info().in_flight, 0);
+}
+
+#[test]
+fn a_probe_is_new_data_when_there_is_some() {
+    let mut flow = Flow::new(true, false, reno());
+    flow.write(12);
+    assert_eq!(flow.sent_numbers().len(), 10, "the window holds two segments back");
+    // The probe goes out beyond the window.
+    assert_eq!(flow.sent_until(202), [(202, 10)]);
+    // After a probe the timer is the retransmission timeout: one probe, not a series.
+    assert_eq!(flow.sent_until(501), []);
+    assert_eq!(flow.sent_until(502), [(502, 0)]);
+    assert_eq!(flow.stream.info().timeouts, 1);
+}
+
+#[test]
+fn a_probe_for_a_single_segment_waits_for_a_delayed_acknowledgment() {
+    let mut flow = Flow::new(true, false, reno());
+    flow.write(1);
+    flow.sent();
+    // Two round trips and the 200 ms a peer may hold its acknowledgment back; the timeout
+    // of 300 ms comes first, and the probe goes out then.
+    assert_eq!(flow.sent_until(299), []);
+    assert_eq!(flow.sent_until(300), [(300, 0)]);
+    assert_eq!(flow.stream.info().timeouts, 0);
+    // Then the timeout, counted from the probe.
+    assert_eq!(flow.sent_until(599), []);
+    assert_eq!(flow.sent_until(600), [(600, 0)]);
+    assert_eq!(flow.stream.info().timeouts, 1);
+}
+
+#[test]
+fn a_loss_that_the_probe_repaired_reduces_the_window_once() {
+    let mut flow = Flow::new(true, false, reno());
+    flow.write(3);
+    flow.sent();
+    flow.at(100);
+    flow.ack(2, &[]);
+    // The third segment is lost. One segment in flight: the probe would wait two round
+    // trips and 200 ms from the acknowledgment, and goes out when the timeout is due, 300 ms
+    // after it.
+    assert_eq!(flow.sent_until(399), []);
+    assert_eq!(flow.sent_until(400), [(400, 2)]);
+    flow.at(600);
+    flow.ack(3, &[]);
+    assert_eq!(flow.stream.info().slow_start_threshold, u32::MAX, "it may yet turn out that both copies arrived");
+    // The next acknowledgment goes beyond the probe and says nothing of a duplicate: the
+    // probe has repaired a loss.
+    flow.write(1);
+    flow.sent();
+    flow.at(700);
+    flow.ack(4, &[]);
+    let info = flow.stream.info();
+    assert!(info.slow_start_threshold < 10_000 && info.congestion_window == info.slow_start_threshold, "{info:?}");
+    assert_eq!((info.recoveries, info.bytes_lost), (0, 0));
+}
+
+#[test]
+fn a_probe_that_arrives_twice_reduces_nothing() {
+    let mut flow = Flow::new(true, false, reno());
+    flow.write(3);
+    flow.sent();
+    flow.at(100);
+    flow.ack(2, &[]);
+    assert_eq!(flow.sent_until(400), [(400, 2)]);
+    // The acknowledgment of the third segment was only late: the peer reports the probe as
+    // a duplicate.
+    flow.at(510);
+    flow.ack(3, &[]);
+    flow.at(600);
+    flow.ack(3, &[(2, 3)]);
+    flow.write(1);
+    flow.sent();
+    flow.at(700);
+    flow.ack(4, &[]);
+    let info = flow.stream.info();
+    assert_eq!((info.slow_start_threshold, info.duplicates_reported), (u32::MAX, 1));
+    assert!(info.congestion_window >= 10_000);
+}
+
+// Timeouts.
+
+#[test]
+fn a_timeout_sends_the_first_segment_and_spares_what_was_sent_lately() {
+    let mut flow = Flow::new(true, false, reno());
+    flow.write(2);
+    flow.sent();
+    flow.at(100);
+    flow.ack(1, &[]);
+    // The second segment is lost, and so is the probe for it, at 400 ms. More data is
+    // written just before the timeout.
+    assert_eq!(flow.sent_until(400), [(400, 1)]);
+    flow.at(690);
+    flow.write(3);
+    assert_eq!(flow.sent_numbers(), [2, 3, 4]);
+    assert_eq!(flow.sent_until(699), []);
+    // The timeout, 300 ms after the probe: only the segment that has waited goes again.
+    assert_eq!(flow.sent_until(700), [(700, 1)]);
+    let info = flow.stream.info();
+    assert_eq!((info.timeouts, info.bytes_lost, info.in_flight), (1, 1000, 4000));
+}
+
+#[test]
+fn a_peer_that_throws_away_what_it_reported_gets_it_again() {
+    let mut flow = Flow::new(true, false, reno());
+    flow.write(4);
+    flow.sent();
+    flow.at(100);
+    flow.ack(0, &[(1, 4)]);
+    assert_eq!(flow.sent_numbers(), [0], "three segments reported: the first is lost");
+    flow.at(200);
+    // The peer acknowledges the first segment only, as if it had never had the others,
+    // and reports nothing any more.
+    flow.ack(1, &[]);
+    assert_eq!(flow.sent(), []);
+    // When the timer runs out, what the peer had reported is the first that is
+    // outstanding: its reports are forgotten (RFC 2018, section 8).
+    flow.at(700);
+    assert_eq!(flow.sent_numbers(), [1]);
+    assert_eq!(flow.stream.info().timeouts, 1);
+    flow.ack(2, &[]);
+    assert_eq!(flow.sent_numbers(), [2, 3]);
+}
+
+#[test]
+fn after_a_timeout_the_rest_goes_again_as_the_window_opens() {
+    let mut flow = Flow::new(false, false, reno());
+    flow.write(12);
+    assert_eq!(flow.sent_numbers().len(), 10);
+    assert_eq!(flow.sent_until(300), [(300, 0)], "the timeout");
+    let info = flow.stream.info();
+    assert_eq!((info.timeouts, info.congestion_window, info.slow_start_threshold), (1, 1000, 5000));
+    // Each acknowledgment opens the window by a segment, as in slow start, and what
+    // follows the first segment goes again before anything new.
+    flow.at(400);
+    flow.ack(1, &[]);
+    assert_eq!(flow.sent_numbers(), [1, 2]);
+    flow.ack(2, &[]);
+    assert_eq!(flow.sent_numbers(), [3, 4]);
+    assert_eq!(flow.stream.info().congestion_window, 3000);
+}
+
+// Without SACK: duplicate acknowledgments (RFC 6582).
+
+#[test]
+fn three_duplicate_acknowledgments_send_the_missing_segment_again() {
+    let mut flow = Flow::new(false, false, reno());
+    flow.write(12);
+    assert_eq!(flow.sent_numbers().len(), 10);
+    flow.at(100);
+    // Each of the first two lets a new segment out (RFC 3042).
+    flow.ack(0, &[]);
+    assert_eq!(flow.sent_numbers(), [10]);
+    flow.ack(0, &[]);
+    assert_eq!(flow.sent_numbers(), [11]);
+    flow.ack(0, &[]);
+    assert_eq!(flow.sent_numbers(), [0]);
+    let info = flow.stream.info();
+    assert_eq!((info.recoveries, info.slow_start_threshold), (1, 5000));
+    // More duplicates: the other segments arrive. Nothing more is taken to be lost.
+    for _ in 0..8 {
+        flow.ack(0, &[]);
+    }
+    assert_eq!(flow.sent(), []);
+    flow.at(200);
+    flow.ack(12, &[]);
+    let info = flow.stream.info();
+    assert_eq!((info.congestion_window, info.in_flight, info.bytes_retransmitted), (5000, 0, 1000));
+    // Duplicates of the last acknowledgment are echoes of the repair: they start no new
+    // one (RFC 6582, section 3.2, step 2).
+    flow.write(4);
+    flow.sent();
+    for _ in 0..3 {
+        flow.ack(12, &[]);
+    }
+    assert_eq!(flow.sent(), []);
+    assert_eq!(flow.stream.info().recoveries, 1);
+}
+
+#[test]
+fn an_acknowledgment_that_stops_short_sends_the_next_hole_again() {
+    let mut flow = Flow::new(false, false, reno());
+    flow.write(10);
+    flow.sent();
+    flow.at(100);
+    // The first and the sixth segment are lost.
+    for _ in 0..3 {
+        flow.ack(0, &[]);
+    }
+    assert_eq!(flow.sent_numbers(), [0]);
+    for _ in 0..5 {
+        flow.ack(0, &[]);
+    }
+    assert_eq!(flow.sent(), []);
+    flow.at(200);
+    flow.ack(5, &[]);
+    assert_eq!(flow.sent_numbers(), [5], "a partial acknowledgment");
+    assert_eq!(flow.stream.info().recoveries, 1, "the same repair");
+    flow.at(300);
+    flow.ack(10, &[]);
+    assert_eq!((flow.sent(), flow.stream.info().in_flight), (vec![], 0));
+}
+
+// The window.
+
+#[test]
+fn a_connection_whose_syn_was_lost_starts_with_one_segment() {
+    let mut script = Script::new();
+    let stream = script.stack.tcp_connect(None, "10.0.0.2:8080".parse().unwrap(), reno()).into_stream().unwrap();
+    script.collect();
+    let mut peer = Peer::new("10.0.0.2:8080", &stream.local_addr().unwrap().to_string());
+    peer.mss = Some(MSS as u16);
+    assert_eq!(peer.expect(&mut script).flags, SYN);
+    script.sleep(ms(1000));
+    peer.take(&mut script);
+    let info = stream.info();
+    assert_eq!((info.congestion_window, info.slow_start_threshold, info.timeouts), (1000, 5000, 1));
+    script.write(&stream, &[1u8; 3000]);
+    assert_eq!(peer.expect(&mut script).data.len(), 1000);
+    script.expect_nothing();
+}
+
+#[test]
+fn a_window_that_is_not_used_shrinks_after_five_minutes() {
+    let mut flow = Flow::new(true, false, reno());
+    flow.write(10);
+    flow.sent();
+    flow.at(100);
+    flow.ack(10, &[]);
+    assert_eq!(flow.stream.info().congestion_window, 20_000);
+    // Four minutes of silence: the window is as it was (RFC 7661).
+    flow.at(240_000);
+    flow.write(16);
+    assert_eq!(flow.sent_numbers().len(), 16);
+    flow.at(240_100);
+    flow.ack(26, &[]);
+    let window = flow.stream.info().congestion_window;
+    assert!(window >= 20_000);
+    // Eleven minutes: halved twice, but not below the window a connection starts with.
+    flow.at(240_100 + 660_000);
+    flow.write(16);
+    assert_eq!(flow.sent_numbers().len(), 10);
+    assert_eq!(flow.stream.info().congestion_window, (window / 4).max(10_000));
+}
+
+// The congestion controls.
+
+/// A congestion control of an application's own: a window that never changes.
+struct Fixed(u32);
+
+impl Congestion for Fixed {
+    fn on_sent(&mut self, _now: Instant, _bytes: u32, _sender: &Sender) {}
+    fn on_ack(&mut self, _now: Instant, _sample: &RateSample, _sender: &Sender) {}
+    fn on_congestion(&mut self, _now: Instant, _event: CongestionEvent, _sender: &Sender) {}
+    fn on_recovered(&mut self, _now: Instant) {}
+    fn on_idle(&mut self, _now: Instant, _idle: Duration) {}
+
+    fn window(&self) -> u32 {
+        self.0
+    }
+
+    fn slow_start_threshold(&self) -> u32 {
+        u32::MAX
+    }
+
+    fn name(&self) -> &'static str {
+        "fixed"
+    }
+}
+
+#[test]
+fn may_18_the_congestion_control_can_be_chosen() {
+    let mut flow = Flow::new(true, false, TcpOptions::default());
+    assert_eq!(flow.stream.info().congestion, "reno");
+    flow.write(12);
+    assert_eq!(flow.sent_numbers().len(), 10);
+    flow.at(100);
+    flow.ack(10, &[]);
+    assert_eq!(flow.sent_numbers(), [10, 11]);
+    // One of the application's own.
+    let fixed = Algorithm::Other(Arc::new(|mss| Box::new(Fixed(3 * mss))));
+    let mut flow = Flow::new(true, false, TcpOptions { congestion: fixed, ..TcpOptions::default() });
+    assert_eq!(flow.stream.info().congestion, "fixed");
+    flow.write(8);
+    assert_eq!(flow.sent_numbers(), [0, 1, 2]);
+    flow.at(100);
+    flow.ack(2, &[]);
+    assert_eq!(flow.sent_numbers(), [3, 4]);
+    assert_eq!(flow.stream.info().congestion_window, 3000);
+}
