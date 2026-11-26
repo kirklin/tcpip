@@ -820,7 +820,9 @@ fn timeout(context: &mut Context<'_>, conn: &mut Tcb) {
     };
     let stalled = conn.snd.stalled_since.map_or(Duration::ZERO, |since| now.since(since));
     if conn.snd.retries > limit || conn.options.user_timeout.is_some_and(|limit| stalled >= limit) {
-        conn.fail(context, Error::TimedOut);
+        // A router that said why nothing gets through gave the better reason.
+        let error = conn.soft_error.unwrap_or(Error::TimedOut);
+        conn.fail(context, error);
         return;
     }
     if conn.snd.retries == REROUTE_RETRIES {

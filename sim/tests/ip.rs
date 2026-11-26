@@ -1,9 +1,10 @@
 //! The IP layer and ICMP, packet by packet.
 
 use std::net::IpAddr;
+use std::time::Duration;
 
 use bytes::Bytes;
-use tcpip::wire::{icmpv4, icmpv6, protocol};
+use tcpip::wire::{icmpv4, icmpv6, ipv6, protocol};
 use tcpip::{DropReason, Error, Interface, Offload, Received, Route};
 use tcpip_sim::Script;
 use tcpip_sim::packet::{Ip, Transport, echo_request, icmpv4 as build_icmpv4, icmpv6 as build_icmpv6};
@@ -155,17 +156,64 @@ fn packets_for_other_hosts_are_dropped_unless_the_interface_takes_all() {
 }
 
 #[test]
-fn a_protocol_that_nothing_takes_is_dropped() {
+fn a_protocol_that_nothing_takes_is_reported() {
     let mut script = Script::new();
-    script.inject(&Ip::new(Script::peer_v4(), Script::local_v4(), 99).build(b"whatever protocol 99 carries"));
-    script.inject(&Ip::new(Script::peer_v6(), Script::local_v6(), 99).build(b"whatever protocol 99 carries"));
-    script.expect_nothing();
+    let packet = Ip::new(Script::peer_v4(), Script::local_v4(), 99).build(b"whatever protocol 99 carries");
+    script.inject(&packet);
+    let error = script.expect();
+    assert_eq!((error.src, error.dst), (Script::local_v4(), Script::peer_v4()));
+    let Transport::Icmpv4(message, quote) = error.transport else { panic!() };
+    assert_eq!(message, icmpv4::Message::DestinationUnreachable { code: icmpv4::unreachable::PROTOCOL, mtu: 0 });
+    assert_eq!(quote, packet, "the error quotes the packet it is about");
+
+    let mut ip = Ip::new(Script::peer_v6(), Script::local_v6(), 99);
+    // Destination options of padding in front, so that the byte that names protocol 99 lies
+    // in the extension header.
+    ip.extensions = Some((protocol::DESTINATION, vec![99, 0, 1, 4, 0, 0, 0, 0]));
+    let packet = ip.build(b"whatever protocol 99 carries");
+    script.inject(&packet);
+    let error = script.expect();
+    let Transport::Icmpv6(message, quote) = error.transport else { panic!() };
+    assert_eq!(message, icmpv6::Message::ParameterProblem { code: ipv6::PROBLEM_NEXT_HEADER, pointer: 40 });
+    assert_eq!(quote, packet);
     assert_eq!(drops(&script, DropReason::Protocol), 2);
-    // So is an ICMP message that is no echo.
-    script.inject(&build_icmpv4(&Ip::new(Script::peer_v4(), Script::local_v4(), protocol::ICMP), icmpv4::Message::TimeExceeded { code: 0 }, &[0; 28]));
-    script.inject(&build_icmpv6(&Ip::new(Script::peer_v6(), Script::local_v6(), protocol::ICMPV6), icmpv6::Message::TimeExceeded { code: 0 }, &[0; 48]));
+}
+
+#[test]
+fn an_error_quotes_no_more_than_its_limit() {
+    let mut script = Script::new();
+    script.interface.set_mtu(9000).unwrap();
+    let packet = Ip::new(Script::peer_v4(), Script::local_v4(), 99).build(&[3u8; 2000]);
+    script.inject(&packet);
+    let (_, sent) = script.next_sent().unwrap();
+    assert_eq!(sent.bytes.len(), 576);
+    let Transport::Icmpv4(_, quote) = sent.parse().transport else { panic!() };
+    assert_eq!(quote, packet[..576 - 28]);
+    let packet = Ip::new(Script::peer_v6(), Script::local_v6(), 99).build(&[3u8; 2000]);
+    script.inject(&packet);
+    let (_, sent) = script.next_sent().unwrap();
+    assert_eq!(sent.bytes.len(), 1280);
+}
+
+#[test]
+fn errors_are_not_sent_about_errors_or_to_many() {
+    let mut script = Script::new();
+    // An ICMP error of a kind nothing handles yet, about nothing: no error about it.
+    let error = build_icmpv4(&Ip::new(Script::peer_v4(), Script::local_v4(), protocol::ICMP), icmpv4::Message::TimeExceeded { code: 0 }, &[0; 28]);
+    script.inject(&error);
+    let error = build_icmpv6(&Ip::new(Script::peer_v6(), Script::local_v6(), protocol::ICMPV6), icmpv6::Message::TimeExceeded { code: 0 }, &[0; 48]);
+    script.inject(&error);
+    assert_eq!(drops(&script, DropReason::IcmpUnmatched), 2);
+    // A packet to the broadcast address of the link, or to all hosts.
+    script.inject(&Ip::new(Script::peer_v4(), "10.0.0.255".parse().unwrap(), 99).build(b"x"));
+    script.inject(&Ip::new(Script::peer_v4(), "255.255.255.255".parse().unwrap(), 99).build(b"x"));
+    script.inject(&Ip::new(Script::peer_v4(), "224.0.0.1".parse().unwrap(), 99).build(b"x"));
+    script.inject(&Ip::new(Script::peer_v6(), "ff02::1".parse().unwrap(), 99).build(b"x"));
+    // A sender nobody can answer.
+    script.inject(&Ip::new("0.0.0.0".parse().unwrap(), Script::local_v4(), 99).build(b"x"));
+    script.inject(&Ip::new("::".parse().unwrap(), Script::local_v6(), 99).build(b"x"));
+    assert_eq!(drops(&script, DropReason::Protocol), 6);
     script.expect_nothing();
-    assert_eq!(drops(&script, DropReason::IcmpIgnored), 2);
 }
 
 #[test]
@@ -181,6 +229,26 @@ fn echo_requests_to_many_are_answered_only_over_ipv6() {
 }
 
 #[test]
+fn one_sender_gets_one_error_a_second() {
+    let mut script = Script::new();
+    let packet = Ip::new(Script::peer_v4(), Script::local_v4(), 99).build(b"x");
+    script.inject(&packet);
+    script.inject(&packet);
+    script.sleep(Duration::from_millis(999));
+    script.inject(&packet);
+    assert!(script.next_sent().is_some());
+    script.expect_nothing();
+    assert_eq!(drops(&script, DropReason::IcmpRateLimit), 2);
+    script.sleep(Duration::from_millis(1));
+    script.inject(&packet);
+    let (at, _) = script.next_sent().unwrap();
+    assert_eq!(at.as_millis(), 1000);
+    // Another sender is not held back by the first.
+    script.inject(&Ip::new("10.0.0.3".parse().unwrap(), Script::local_v4(), 99).build(b"x"));
+    assert!(script.next_sent().is_some());
+}
+
+#[test]
 fn extension_headers_are_walked_before_delivery() {
     let mut script = Script::new();
     let mut ip = Ip::new(Script::peer_v6(), Script::local_v6(), protocol::ICMPV6);
@@ -189,9 +257,14 @@ fn extension_headers_are_walked_before_delivery() {
     let Transport::Icmpv6(message, data) = script.expect().transport else { panic!() };
     assert_eq!((message, &data[..]), (icmpv6::Message::EchoReply { id: 5, seq: 6 }, &b"behind two headers"[..]));
 
-    // Options the stack does not know, which ask for an error or for silence.
+    // An option that asks for an error when it is not known.
     ip.extensions = Some((protocol::DESTINATION, vec![protocol::ICMPV6, 0, 0x9e, 4, 0, 0, 0, 0]));
-    script.inject(&build_icmpv6(&ip, icmpv6::Message::EchoRequest { id: 5, seq: 6 }, b""));
+    let packet = build_icmpv6(&ip, icmpv6::Message::EchoRequest { id: 5, seq: 6 }, b"");
+    script.inject(&packet);
+    let Transport::Icmpv6(message, quote) = script.expect().transport else { panic!() };
+    assert_eq!(message, icmpv6::Message::ParameterProblem { code: ipv6::PROBLEM_OPTION, pointer: 42 });
+    assert_eq!(quote, packet);
+    // An option that asks for silence.
     ip.extensions = Some((protocol::DESTINATION, vec![protocol::ICMPV6, 0, 0x5e, 4, 0, 0, 0, 0]));
     script.inject(&build_icmpv6(&ip, icmpv6::Message::EchoRequest { id: 5, seq: 6 }, b""));
     script.expect_nothing();

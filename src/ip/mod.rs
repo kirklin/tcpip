@@ -270,8 +270,16 @@ fn input_v6<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8],
         gso,
         local,
     };
-    let Ok(upper) = ipv6::walk(data, &header) else {
-        return context.dropped(DropReason::ExtensionHeader);
+    let upper = match ipv6::walk(data, &header) {
+        Ok(upper) => upper,
+        Err(ipv6::Refused::Dropped) => return context.dropped(DropReason::ExtensionHeader),
+        Err(ipv6::Refused::Problem { code, pointer, even_multicast }) => {
+            context.dropped(DropReason::ExtensionHeader);
+            if even_multicast || !header.dst.is_multicast() {
+                icmp::error(context, &packet, icmp::Problem::Parameter { code, pointer });
+            }
+            return;
+        }
     };
     packet.protocol = upper.protocol;
     packet.offset = upper.offset;
@@ -304,7 +312,10 @@ fn deliver<'f>(context: &mut Context<'_>, packet: &Packet<'f>, batch: &mut Batch
         (protocol::ICMP, IpAddr::V4(_)) => icmp::input_v4(context, packet),
         (protocol::ICMPV6, IpAddr::V6(_)) => icmp::input_v6(context, packet),
         (protocol::NO_NEXT, IpAddr::V6(_)) => {}
-        _ => context.dropped(DropReason::Protocol),
+        _ => {
+            context.dropped(DropReason::Protocol);
+            icmp::error(context, packet, icmp::Problem::Protocol);
+        }
     }
 }
 

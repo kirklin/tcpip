@@ -11,6 +11,7 @@ use bytes::Bytes;
 
 use crate::buffer::{Chunk, Pressure};
 use crate::error::{Error, Result};
+use crate::ip::icmp::{self, Problem};
 use crate::ip::{self, Context};
 use crate::stack::{Inner, Stack};
 use crate::tcp::conn::{Tcb, flow_label, initial_sequence, timestamp_offset};
@@ -101,6 +102,23 @@ impl Drop for TcpListener {
 pub enum Reject {
     /// With a reset: the peer learns at once that nobody takes the connection.
     Reset,
+    /// With an ICMP error that says the destination cannot be reached, for a SYN that has
+    /// not been answered. A connection whose handshake the stack has answered already is
+    /// reset.
+    Unreachable(Unreachable),
+}
+
+/// Why a destination cannot be reached, as an ICMP error tells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unreachable {
+    /// No route leads to its network.
+    Network,
+    /// The host does not answer.
+    Host,
+    /// Nothing listens on the port.
+    Port,
+    /// A rule forbids the connection.
+    Prohibited,
 }
 
 /// A connection that a peer has opened and the application has not taken yet.
@@ -180,6 +198,16 @@ impl Incoming {
                     output::bare(context, &conn.tuple, 0, ack, Flags::RST | Flags::ACK, Marks::of(conn));
                     conn.fail(context, Error::Closed);
                 }
+                (State::Pending, Reject::Unreachable(why)) => {
+                    let problem = match why {
+                        Unreachable::Network => Problem::Network,
+                        Unreachable::Host => Problem::Host,
+                        Unreachable::Port => Problem::Port,
+                        Unreachable::Prohibited => Problem::Prohibited,
+                    };
+                    icmp::error_for_syn(context, conn.tuple.local, conn.tuple.remote, conn.rcv.irs, conn.port, problem);
+                    conn.fail(context, Error::Closed);
+                }
                 _ => abort(context, conn),
             }
             ((), true)
@@ -240,6 +268,13 @@ impl TcpStream {
     /// The address and port of the peer.
     pub fn peer_addr(&self) -> Result<SocketAddr> {
         self.peek(|conn| conn.tuple.remote).ok_or(Error::Closed)
+    }
+
+    /// What a router last said about the way to the peer, if anything since the last call:
+    /// that a network or a host cannot be reached, that packets run out of hops. The
+    /// connection goes on all the same (RFC 9293, section 3.9.2.2).
+    pub fn take_error(&self) -> Option<Error> {
+        self.with(|_, conn| (conn.soft_error.take(), false)).ok().flatten()
     }
 
     /// What the connection knows about itself.

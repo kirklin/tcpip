@@ -704,7 +704,7 @@ pub(crate) fn on_timeout(context: &mut Context<'_>, conn: &mut Tcb, first: bool)
 
 /// Makes everything that is outstanding go out again with the next output, for a reason
 /// that says nothing about congestion: a handshake whose other end has not seen this end's
-/// part of it. The window stays as it is.
+/// part of it, or packets that were too large for the path. The window stays as it is.
 pub(crate) fn send_again(conn: &mut Tcb, now: Instant) {
     let mut dropped = Vec::new();
     conn.snd.records.lose_on_timeout(None, now, &mut dropped);

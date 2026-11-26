@@ -1,5 +1,6 @@
-//! The largest packet a path takes: the search for it by probing (RFC 4821), and what the
-//! stack remembers of it.
+//! The largest packet a path takes: what routers say about it (RFC 1191, RFC 8201), what
+//! the stack remembers of it, and the search for it by probing where routers say nothing
+//! (RFC 4821).
 
 use std::net::IpAddr;
 use std::sync::PoisonError;
@@ -7,6 +8,7 @@ use std::time::Duration;
 
 use hashbrown::HashMap;
 
+use crate::error::Error;
 use crate::random::Key;
 use crate::sync::Mutex;
 use crate::sync::atomic::{AtomicUsize, Ordering};
@@ -16,17 +18,37 @@ use crate::time::Instant;
 pub(crate) const MIN_V4: usize = 68;
 pub(crate) const MIN_V6: usize = 1280;
 
-/// For how long what the stack has learned about the size of a path counts, and how long a
-/// search that has found its size rests before it looks for a larger one.
+/// For how long what a router said about a path counts, and how long a search that has
+/// found its size rests before it looks for a larger one (RFC 1191, section 6.3).
 pub(crate) const KEPT: Duration = Duration::from_secs(600);
 /// How many destinations a stack remembers the path MTU of.
 const REMEMBERED: usize = 16_384;
+/// The sizes that links are known to have (RFC 1191, section 7.1): a router that does not
+/// say what its link takes is taken to mean the next one below the packet it turned away.
+const PLATEAUS: [usize; 11] = [65_535, 32_000, 17_914, 8_166, 4_352, 2_002, 1_492, 1_006, 508, 296, 68];
 /// A search has found its size when what it knows to pass and what it knows to fail are
 /// this close.
 const CLOSE: usize = 8;
 /// The payload of the segments of a connection whose packets seem to vanish for their
 /// size, from which it searches upward again.
 pub(crate) const BASE_MSS: u32 = 1024;
+
+/// What an ICMP error says to whoever sent the packet it quotes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Signal {
+    /// The destination cannot be reached at the moment, for a reason that may pass.
+    Soft(Error),
+    /// Nothing at the destination takes the packet.
+    Refused,
+    /// A link on the path takes packets of `mtu` bytes at most; zero if the router did not
+    /// say. The packet it turned away was `packet` bytes long.
+    TooBig { mtu: usize, packet: usize },
+}
+
+/// The next size that links are known to have below a packet of `packet` bytes.
+pub(crate) fn plateau(packet: usize) -> usize {
+    PLATEAUS.iter().copied().find(|size| *size < packet).unwrap_or(MIN_V4)
+}
 
 /// The smallest path MTU of the family of `addr`.
 pub(crate) fn floor(addr: IpAddr) -> usize {
@@ -180,7 +202,18 @@ mod tests {
     use crate::random::Keys;
 
     #[test]
-    fn what_was_learned_counts_for_ten_minutes() {
+    fn a_router_that_names_no_size_means_the_next_one_links_have() {
+        assert_eq!(plateau(1500), 1492);
+        assert_eq!(plateau(1492), 1006);
+        assert_eq!(plateau(9000), 8166);
+        assert_eq!(plateau(65_535), 32_000);
+        assert_eq!(plateau(300), 296);
+        assert_eq!(plateau(68), 68);
+        assert_eq!(plateau(20), 68);
+    }
+
+    #[test]
+    fn what_a_router_said_counts_for_ten_minutes() {
         let mut cache = Cache::new(Keys::new([1; 32]).tables);
         let dst: IpAddr = "192.0.2.1".parse().unwrap();
         let now = Instant::from_secs(100);

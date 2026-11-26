@@ -11,9 +11,10 @@ use xtun_wire::checksum::Sum;
 use super::conn::{DECISION, DEFAULT_MSS_V4, DEFAULT_MSS_V6, LINGER, Tcb, flow_label, initial_sequence, timestamp_offset};
 use super::input::{self, Segment, negotiate};
 use super::listen::Listener;
+use super::pmtu::Signal;
 use super::recv::Chunks;
 use super::send::Stamp;
-use super::seq::before;
+use super::seq::{before, widen};
 use super::shard::{ConnId, Shard, Timer};
 use super::{Handshake, State, Tuple, cookie, fastopen, output};
 use crate::buffer::{Chunk, Packer, Pool};
@@ -407,6 +408,24 @@ fn open(context: &mut Context<'_>, shard: &mut Shard, index: usize, segment: Seg
         shard.put(conn);
     }
     Some(id)
+}
+
+/// Hands what an ICMP error says to the connection whose packet it quotes: the one between
+/// the two ends of `tuple` that has the sequence number `seq` on its way. An error that
+/// quotes nothing a connection has outstanding is believed by none (RFC 5927, section 4).
+/// Returns whether a connection took it.
+pub(crate) fn error(context: &mut Context<'_>, tuple: Tuple, seq: u32, signal: Signal) -> bool {
+    let mut shard = context.shard(context.inner.shard_of(&tuple));
+    let Some(mut conn) = shard.table.get(&tuple).copied().and_then(|id| shard.take(id)) else { return false };
+    let at = widen(seq, conn.seq(conn.snd.una), conn.snd.una);
+    let outstanding = at >= conn.snd.una as i64 && at < conn.snd.nxt as i64;
+    if !outstanding {
+        shard.put(conn);
+        return false;
+    }
+    input::signal(context, &mut conn, signal);
+    shard.settle(context, conn);
+    true
 }
 
 /// Whether a SYN asks for explicit congestion notification: with both of its flags (RFC

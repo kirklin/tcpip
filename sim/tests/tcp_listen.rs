@@ -7,8 +7,10 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tcpip::tcp::State;
+use tcpip::wire::icmpv4;
 use tcpip::wire::tcp::Flags;
-use tcpip::{DropReason, Error, Handshake, Interface, ListenOptions, Local, Reject, TcpListener};
+use tcpip::{DropReason, Error, Handshake, Interface, ListenOptions, Local, Reject, TcpListener, Unreachable};
+use tcpip_sim::packet::Transport;
 use tcpip_sim::{Peer, Script, now, poll_once};
 
 const ACK: Flags = Flags::ACK;
@@ -75,6 +77,40 @@ fn a_syn_can_be_turned_away_with_a_reset() {
     assert_eq!((reset.flags, reset.seq, reset.ack), (RST | ACK, 0, peer.seq));
     script.expect_nothing();
     assert_eq!(script.stack.connection_count(), 0);
+}
+
+#[test]
+fn a_syn_can_be_turned_away_as_unreachable() {
+    for (why, code) in [
+        (Unreachable::Network, icmpv4::unreachable::NETWORK),
+        (Unreachable::Host, icmpv4::unreachable::HOST),
+        (Unreachable::Port, icmpv4::unreachable::PORT),
+        (Unreachable::Prohibited, icmpv4::unreachable::ADMINISTRATIVELY_PROHIBITED),
+    ] {
+        let (mut script, listener) = asking();
+        let mut peer = Peer::v4(80);
+        peer.send(&mut script, SYN, b"");
+        listener.try_accept().unwrap().reject(Reject::Unreachable(why));
+        script.collect();
+        let parsed = script.expect();
+        assert_eq!((parsed.src, parsed.dst), (peer.stack.ip(), peer.addr.ip()));
+        let Transport::Icmpv4(message, quote) = parsed.transport else { panic!("{parsed:?}") };
+        assert_eq!(message, icmpv4::Message::DestinationUnreachable { code, mtu: 0 });
+        // The error quotes the SYN: its addresses, its ports and its sequence number.
+        assert_eq!((quote.len(), quote[0], quote[9]), (28, 0x45, 6), "an IPv4 header without options, for TCP");
+        assert_eq!((&quote[12..16], &quote[16..20]), (&[10, 0, 0, 2][..], &[10, 0, 0, 1][..]));
+        assert_eq!(&quote[20..28], [&peer.addr.port().to_be_bytes()[..], &80u16.to_be_bytes(), &peer.seq.wrapping_sub(1).to_be_bytes()].concat());
+        script.expect_nothing();
+        assert_eq!(script.stack.connection_count(), 0);
+    }
+    // The same over IPv6.
+    let (mut script, listener) = asking();
+    let mut peer = Peer::v6(80);
+    peer.send(&mut script, SYN, b"");
+    listener.try_accept().unwrap().reject(Reject::Unreachable(Unreachable::Host));
+    script.collect();
+    let parsed = script.expect();
+    assert!(matches!(parsed.transport, Transport::Icmpv6(tcpip::wire::icmpv6::Message::DestinationUnreachable { .. }, _)), "{parsed:?}");
 }
 
 #[test]
@@ -298,8 +334,8 @@ fn a_listener_that_answers_at_once_hands_over_finished_handshakes() {
     peer.send(&mut script, ACK, b"");
     let incoming = listener.try_accept().unwrap();
     assert_eq!(incoming.mss(), Some(1460));
-    // Turned away now, the peer is reset.
-    incoming.reject(Reject::Reset);
+    // Turned away now, the peer is reset: its handshake was answered.
+    incoming.reject(Reject::Unreachable(Unreachable::Host));
     script.collect();
     assert!(peer.expect(&mut script).flags.contains(RST));
     // One that is ignored hears nothing until it sends.

@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use super::congestion::CongestionEvent;
 use super::conn::{CHALLENGE_INTERVAL, DEFAULT_MSS_V4, DEFAULT_MSS_V6, DELAYED_ACK, LINGER, MIN_MSS, QUICK_ACKS, Tcb, Timestamps};
+use super::pmtu::{self, Search, Signal};
 use super::recv::{Chunks, Taken};
 use super::seq::{before, widen};
 use super::{State, Tuple, fastopen, output, recovery};
@@ -66,6 +67,39 @@ pub(crate) fn negotiate(context: &Context<'_>, conn: &mut Tcb, options: &Options
     conn.rcv.reserve = 2 * u64::from(conn.snd.mss);
     // The window of a SYN is not scaled: what it told the peer is at most 65,535 bytes.
     conn.rcv.edge = conn.rcv.nxt + conn.rcv.window().min(65_535);
+}
+
+/// What an ICMP error that quotes a packet of the connection does to it (RFC 9293, section
+/// 3.9.2.2; RFC 5927).
+pub(crate) fn signal(context: &mut Context<'_>, conn: &mut Tcb, signal: Signal) {
+    let handshake = matches!(conn.state, State::SynSent | State::SynReceived);
+    match signal {
+        // The connection goes on: the way may come back. The application can ask what was
+        // said, and a connection that gives up in the end says so.
+        Signal::Soft(error) => conn.soft_error = Some(error),
+        // Nobody takes the connection there. One that is set up was taken once, and an
+        // error that says otherwise is no more than a hint.
+        Signal::Refused if handshake => conn.fail(context, Error::ConnectionRefused),
+        Signal::Refused => conn.soft_error = Some(Error::PortUnreachable),
+        Signal::TooBig { mtu, packet } => {
+            let remote = conn.tuple.remote.ip();
+            // A router that does not say what its link takes means the next size down.
+            let mtu = if mtu == 0 { pmtu::plateau(packet) } else { mtu }.max(pmtu::floor(remote));
+            if mtu >= conn.pmtu {
+                return;
+            }
+            let ceiling = conn.path.as_ref().map_or(conn.pmtu, |(path, _)| path.mtu());
+            conn.pmtu = mtu;
+            conn.pmtu_learned = true;
+            conn.update_mss();
+            // Once what the router said is old, the connection looks whether it still holds.
+            conn.search = Some(Search::new(mtu, ceiling, context.now + pmtu::KEPT));
+            context.inner.path_mtus.set(remote, mtu, context.now);
+            // What is on its way in packets of the old size goes again in smaller ones. The
+            // path is not congested for that: the window stays.
+            recovery::send_again(conn, context.now);
+        }
+    }
 }
 
 /// Hands a segment to the connection it belongs to.

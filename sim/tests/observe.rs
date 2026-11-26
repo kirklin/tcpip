@@ -60,9 +60,9 @@ fn every_layer_counts_what_passes_through_it() {
     let stats = script.stack.stats();
     let ip = stats.ip();
     assert_eq!((ip.received, ip.delivered), (5, 5));
-    assert_eq!(ip.sent, 4, "an echo reply, a SYN-ACK and two SYNs");
+    assert_eq!(ip.sent, 5, "an echo reply, an ICMP error, a SYN-ACK and two SYNs");
     let icmp = stats.icmp();
-    assert_eq!((icmp.received, icmp.echoes_answered), (1, 1));
+    assert_eq!((icmp.received, icmp.echoes_answered, icmp.errors_sent, icmp.errors_received), (1, 1, 1, 0));
     let tcp = stats.tcp();
     assert_eq!((tcp.connections_accepted, tcp.connections_opened, tcp.resets_received, tcp.resets_sent, tcp.timeouts), (1, 1, 1, 0, 1));
     assert_eq!(script.interface.traffic().rx_packets, 5);

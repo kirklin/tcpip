@@ -53,6 +53,10 @@ reasons! {
     ReceiveBuffer,
     /// The ICMP message is one the stack does not act on.
     IcmpIgnored,
+    /// The ICMP error is about nothing the stack sent.
+    IcmpUnmatched,
+    /// Errors are sent no faster than the limit allows.
+    IcmpRateLimit,
     /// The packet is a fragment, which the stack does not put together.
     Reassembly,
     /// The segment belongs to no connection.
@@ -164,6 +168,10 @@ pub struct IcmpCounts {
     pub received: u64,
     /// Echo requests the stack answered itself.
     pub echoes_answered: u64,
+    /// Errors that arrived about packets of the stack and reached who had sent them.
+    pub errors_received: u64,
+    /// Errors the stack sent about packets it could not deliver or pass on.
+    pub errors_sent: u64,
 }
 
 /// The counters of ICMP.
@@ -171,6 +179,8 @@ pub struct IcmpCounts {
 pub(crate) struct IcmpCounters {
     pub received: AtomicU64,
     pub echoes_answered: AtomicU64,
+    pub errors_received: AtomicU64,
+    pub errors_sent: AtomicU64,
 }
 
 /// The counters of a stack.
@@ -237,6 +247,8 @@ impl Stats {
         IcmpCounts {
             received: read(&self.icmp.received),
             echoes_answered: read(&self.icmp.echoes_answered),
+            errors_received: read(&self.icmp.errors_received),
+            errors_sent: read(&self.icmp.errors_sent),
         }
     }
 

@@ -12,8 +12,12 @@ pub enum Error {
     ConnectionRefused,
     /// The peer did not answer in time.
     TimedOut,
-    /// No route leads to the destination.
+    /// No route leads to the destination, or a router said so.
     NetworkUnreachable,
+    /// The destination does not answer on its link, or a router said so.
+    HostUnreachable,
+    /// Nothing listens on the port at the destination.
+    PortUnreachable,
     /// The address or port is in use.
     AddressInUse,
     /// The address is not one the stack can use here.
@@ -39,6 +43,8 @@ impl fmt::Display for Error {
             Error::ConnectionRefused => "the peer refused the connection",
             Error::TimedOut => "the peer did not answer in time",
             Error::NetworkUnreachable => "the network is unreachable",
+            Error::HostUnreachable => "the host is unreachable",
+            Error::PortUnreachable => "the port is unreachable",
             Error::AddressInUse => "the address is in use",
             Error::AddressNotAvailable => "the address is not available",
             Error::Closed => "the connection is closed",
@@ -61,6 +67,8 @@ impl From<Error> for std::io::Error {
             Error::ConnectionRefused => ErrorKind::ConnectionRefused,
             Error::TimedOut => ErrorKind::TimedOut,
             Error::NetworkUnreachable => ErrorKind::NetworkUnreachable,
+            Error::HostUnreachable => ErrorKind::HostUnreachable,
+            Error::PortUnreachable => ErrorKind::ConnectionRefused,
             Error::AddressInUse => ErrorKind::AddrInUse,
             Error::AddressNotAvailable => ErrorKind::AddrNotAvailable,
             Error::Closed => ErrorKind::NotConnected,

@@ -249,13 +249,16 @@ pub(crate) struct Tcb {
     pub path: Option<(Path, u64)>,
     /// The largest packet the path to the peer takes, as far as the connection knows.
     pub pmtu: usize,
-    /// Whether that is less than the interface takes: packets of that size were found not to
-    /// arrive.
+    /// Whether that is less than the interface takes: something on the path said so, or
+    /// packets of that size were found not to arrive.
     pub pmtu_learned: bool,
     /// The largest payload the peer takes in a segment, as its SYN named it.
     pub peer_mss: u32,
     /// The search for a larger path MTU, on a connection that has reason to look for one.
     pub search: Option<Search>,
+    /// What a router last said about the way to the peer, for the application to ask
+    /// about; a connection that gives up reports it in place of a timeout.
+    pub soft_error: Option<Error>,
     /// The port of the interface the packets of the connection leave through.
     pub port: usize,
     /// What waits in the output queues for the connection.
@@ -413,6 +416,7 @@ impl Tcb {
             pmtu_learned: false,
             peer_mss: u32::MAX,
             search: None,
+            soft_error: None,
             port: 0,
             flow: Arc::default(),
             flow_label: 0,

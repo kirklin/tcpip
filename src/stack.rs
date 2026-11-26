@@ -12,6 +12,7 @@ use hashbrown::HashMap;
 use crate::address::Prefix;
 use crate::buffer::{Memory, Pool};
 use crate::error::{Error, Result};
+use crate::ip::icmp::Limiter;
 use crate::ip::route::{Hop, Routes};
 use crate::ip::{self, Context};
 use crate::port::{Port, PortState};
@@ -304,6 +305,7 @@ impl Builder {
                 now: AtomicU64::new(now.as_nanos()),
                 config: RwLock::new(Arc::new(config)),
                 writer: Mutex::new(()),
+                icmp: Mutex::new(Limiter::new(now)),
                 identifications,
                 shards: (0..self.shards).map(|_| ShardCell::new(keys.tables, now, alarm.clone())).collect(),
                 alarm,
@@ -337,6 +339,7 @@ pub(crate) struct Inner {
     config: RwLock<Arc<Config>>,
     /// Held by whoever is making the next configuration.
     writer: Mutex<()>,
+    pub icmp: Mutex<Limiter>,
     /// Counters for the identifications of IPv4 packets, chosen by destination.
     identifications: Box<[AtomicU32]>,
     /// The connections, in parts that each have a lock of their own.
