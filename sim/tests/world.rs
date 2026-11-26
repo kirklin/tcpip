@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tcpip::tcp::Algorithm;
 use tcpip::wire::ethernet::Address;
-use tcpip::{DropReason, Error, Instant, Interface, InterfaceBuilder, ListenOptions, Local, Offload, Route, Stack, TcpListener, TcpOptions, TcpStream};
+use tcpip::{AddressStatus, DropReason, Error, Instant, Interface, InterfaceBuilder, ListenOptions, Local, Offload, Route, Stack, TcpListener, TcpOptions, TcpStream};
 use tcpip_sim::{Link, World};
 
 /// A stack with one interface that `builder` describes, the address `10.1.0.<host>/24` and a
@@ -342,9 +342,9 @@ fn the_same_seed_gives_the_same_run() {
     assert_ne!(run(7), run(8));
 }
 
-/// The interface of a host on an Ethernet.
+/// The interface of a host on an Ethernet that uses its addresses from the start.
 fn on_ethernet(host: u8) -> InterfaceBuilder {
-    Interface::ethernet(Address([2, 0, 0, 0, 0, host]))
+    Interface::ethernet(Address([2, 0, 0, 0, 0, host])).conflict_detection(false)
 }
 
 #[test]
@@ -359,4 +359,45 @@ fn two_hosts_on_an_ethernet_find_each_other() {
         assert_eq!(stack.stats().dropped(DropReason::Neighbor), 0);
         assert_eq!(stack.stats().dropped(DropReason::LinkAddress) + stack.stats().dropped(DropReason::LinkHeader), 0);
     }
+}
+
+#[test]
+fn hosts_that_are_given_one_address_do_not_both_use_it() {
+    let own = |host: u8| Interface::ethernet(Address([2, 0, 0, 0, 0, host]));
+    let build = |seed: u8, host: u8| {
+        let stack = Stack::builder().seed([seed; 32]).build(Instant::ZERO);
+        let interface = stack.add_interface(own(host)).unwrap();
+        (stack, interface)
+    };
+    // Two hosts with addresses of their own: both come to use theirs.
+    let ((_first_stack, first), (_second_stack, second)) = (build(1, 1), build(2, 2));
+    first.add_address("10.2.0.1/24".parse().unwrap()).unwrap();
+    second.add_address("10.2.0.2/24".parse().unwrap()).unwrap();
+    let mut world = World::new(5);
+    let link = Link { mtu: 1514, ..Link::with_delay(ms(1)) };
+    world.link(first.port(0), second.port(0), link.clone(), link.clone());
+    world.run(Instant::from_secs(15), |_| false);
+    assert_eq!(first.address_status("10.2.0.1".parse().unwrap()), Some(AddressStatus::Assigned));
+    assert_eq!(second.address_status("10.2.0.2".parse().unwrap()), Some(AddressStatus::Assigned));
+    assert_eq!((first.addresses().len(), second.addresses().len()), (2, 2), "each with its address on the link as well");
+    // A third host is given the address of the first, which answers its question.
+    let (_third_stack, third) = build(3, 3);
+    let mut world = World::new(6);
+    world.link(first.port(0), third.port(0), link.clone(), link.clone());
+    third.add_address("10.2.0.1/24".parse().unwrap()).unwrap();
+    world.run(Instant::from_secs(30), |_| false);
+    assert_eq!(third.address_status("10.2.0.1".parse().unwrap()), Some(AddressStatus::Duplicate));
+    assert_eq!(first.address_status("10.2.0.1".parse().unwrap()), Some(AddressStatus::Assigned));
+    // Two hosts that start out with the same IPv6 address within the same second: the one
+    // that hears the other ask before it has asked itself gives the address up, and the
+    // other one has it.
+    let ((_a_stack, a), (_b_stack, b)) = (build(4, 4), build(5, 5));
+    a.add_address("fd00::7/64".parse().unwrap()).unwrap();
+    b.add_address("fd00::7/64".parse().unwrap()).unwrap();
+    let mut world = World::new(7);
+    world.link(a.port(0), b.port(0), link.clone(), link);
+    world.run(Instant::from_secs(10), |_| false);
+    let statuses = [a.address_status("fd00::7".parse().unwrap()).unwrap(), b.address_status("fd00::7".parse().unwrap()).unwrap()];
+    assert!(statuses.contains(&AddressStatus::Duplicate) && !statuses.contains(&AddressStatus::Tentative), "{statuses:?}");
+    assert!(statuses.iter().filter(|status| **status == AddressStatus::Assigned).count() <= 1);
 }

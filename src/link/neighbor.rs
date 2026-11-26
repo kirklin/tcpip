@@ -441,6 +441,9 @@ pub(crate) fn arp_input(context: &mut Context<'_>, iface: &Arc<Iface>, port: usi
     if packet.sender_hardware == own || !packet.sender_hardware.is_unicast() {
         return context.dropped(DropReason::LinkAddress);
     }
+    if super::address::arp_seen(context, iface, &packet) {
+        return;
+    }
     let sender = (!packet.sender_protocol.is_unspecified()).then_some(IpAddr::V4(packet.sender_protocol));
     let for_us = answers_for(iface, IpAddr::V4(packet.target_protocol), sender);
     if let Some(sender) = sender {
@@ -474,6 +477,7 @@ pub(crate) fn ndp_input(context: &mut Context<'_>, packet: &Packet<'_>, message:
             if src.is_unspecified() && (options.source_link.is_some() || dst != ndp::solicited_node(*target)) {
                 return context.dropped(DropReason::TransportHeader);
             }
+            super::address::solicit_seen(context, iface, *target, src.is_unspecified());
             let asker = (!src.is_unspecified()).then_some(IpAddr::V6(src));
             if !answers_for(iface, IpAddr::V6(*target), asker) {
                 return;
@@ -494,6 +498,7 @@ pub(crate) fn ndp_input(context: &mut Context<'_>, packet: &Packet<'_>, message:
             if *solicited && dst.is_multicast() {
                 return context.dropped(DropReason::TransportHeader);
             }
+            super::address::advert_seen(context, iface, *target);
             let Some(link) = options.target_link.or(packet.link_src) else { return };
             let cache = &iface.state.link.as_ref().expect("an Ethernet interface has a link").neighbors;
             let Some(neighbor) = cache.get(IpAddr::V6(*target)) else { return };

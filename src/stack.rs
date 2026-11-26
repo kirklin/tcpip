@@ -16,6 +16,7 @@ use crate::ip::icmp::Limiter;
 use crate::ip::reassembly::Reassembly;
 use crate::ip::route::{Hop, Routes};
 use crate::ip::{self, Context};
+use crate::link::address::{AddressStatus, Pending};
 use crate::link::{self, Link};
 use crate::port::{Port, PortState};
 use crate::random::{Key, Keys, Numbers};
@@ -69,6 +70,7 @@ pub struct InterfaceBuilder {
     offload: Offload,
     any_address: bool,
     proxy: Vec<Prefix>,
+    conflict_detection: bool,
 }
 
 impl InterfaceBuilder {
@@ -78,6 +80,15 @@ impl InterfaceBuilder {
     /// addresses arrives at the stack.
     pub fn proxy(mut self, prefixes: impl IntoIterator<Item = Prefix>) -> InterfaceBuilder {
         self.proxy = prefixes.into_iter().collect();
+        self
+    }
+
+    /// Whether an Ethernet interface looks whether another host on the link has an address
+    /// before it uses the address; it does unless told otherwise. An interface that does
+    /// not uses every address from the moment it is given: for a stack that is the one to
+    /// hand out the addresses of its link.
+    pub fn conflict_detection(mut self, detect: bool) -> InterfaceBuilder {
+        self.conflict_detection = detect;
         self
     }
 
@@ -117,8 +128,12 @@ pub(crate) struct Iface {
     pub any_address: bool,
     /// The prefixes the interface answers for on its link.
     pub proxy: Vec<Prefix>,
+    /// Whether the interface looks for conflicts before it uses an address.
+    pub detect_conflicts: bool,
     /// The addresses that are the interface's.
     pub addresses: Vec<Prefix>,
+    /// The addresses it is taking into use, and those it gave up as duplicates.
+    pub pending: Vec<Pending>,
     pub state: Arc<IfaceState>,
 }
 
@@ -146,10 +161,11 @@ impl Iface {
 
     /// Whether the interface listens to the IPv6 group `group` for one of its addresses: the
     /// group that those who look for the hardware address of an address ask (RFC 4291,
-    /// section 2.7.1).
+    /// section 2.7.1). An address that is still being taken into use listens too, to hear
+    /// of another host that has it.
     pub fn solicited(&self, group: Ipv6Addr) -> bool {
         let of = |prefix: &Prefix| matches!(prefix.addr(), IpAddr::V6(addr) if ndp::solicited_node(addr) == group);
-        if self.addresses.iter().any(of) {
+        if self.addresses.iter().any(of) || self.pending.iter().any(|pending| pending.status == AddressStatus::Tentative && of(&pending.prefix)) {
             return true;
         }
         // An interface that stands in for prefixes listens for every address in them.
@@ -195,7 +211,9 @@ impl Config {
             offload: Offload { tcp_segments: true, udp_segments: true, checksum: true },
             any_address: false,
             proxy: Vec::new(),
+            detect_conflicts: false,
             addresses: vec![Prefix::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8).expect("eight bits fit"), Prefix::host(IpAddr::V6(Ipv6Addr::LOCALHOST))],
+            pending: Vec::new(),
             state,
         };
         let mut config =
@@ -515,6 +533,30 @@ impl Inner {
     pub fn ring_alarm(&self) {
         self.alarm.ring();
     }
+
+    /// A random number below `bound`.
+    pub fn random_below(&self, bound: u64) -> u64 {
+        self.numbers.lock().unwrap_or_else(PoisonError::into_inner).below(bound)
+    }
+
+    /// Notes what became of an address that the interface `iface` was taking into use: it is
+    /// the interface's from now on, or another host has it.
+    pub fn settle_address(&self, iface: u32, addr: IpAddr, status: AddressStatus) {
+        let _ = self.update(|config| {
+            let slot = config.interfaces.get_mut(iface as usize).and_then(Option::as_mut).ok_or(Error::Closed)?;
+            let mut changed = (**slot).clone();
+            let at = changed.pending.iter().position(|pending| pending.prefix.addr() == addr).ok_or(Error::AddressNotAvailable)?;
+            match status {
+                AddressStatus::Assigned => {
+                    let pending = changed.pending.remove(at);
+                    changed.addresses.push(pending.prefix);
+                }
+                status => changed.pending[at].status = status,
+            }
+            *slot = Arc::new(changed);
+            Ok(())
+        });
+    }
 }
 
 /// A TCP/IP stack. A handle: clones are the same stack, and every method takes `&self`.
@@ -555,7 +597,9 @@ impl Stack {
                 offload: builder.offload,
                 any_address: builder.any_address,
                 proxy: builder.proxy.clone(),
+                detect_conflicts: builder.conflict_detection,
                 addresses: Vec::new(),
+                pending: Vec::new(),
                 state,
             })));
             Ok(id)
@@ -734,22 +778,39 @@ pub(crate) fn add_address(inner: &Inner, id: u32, address: Prefix) -> Result<()>
     if addr.is_unspecified() || addr.is_multicast() || address.broadcast().is_some_and(|broadcast| IpAddr::V4(broadcast) == addr) {
         return Err(Error::AddressNotAvailable);
     }
-    if inner.config().local.contains_key(&addr) {
+    let config = inner.config();
+    if config.local.contains_key(&addr) || config.interfaces.iter().flatten().any(|iface| iface.pending.iter().any(|pending| pending.prefix.addr() == addr)) {
         return Err(Error::AddressInUse);
     }
+    let probe = config.interface(id).is_some_and(|iface| iface.link_address().is_some() && iface.detect_conflicts);
     change_interface(inner, id, |iface| {
-        iface.addresses.push(address);
+        if probe {
+            iface.pending.push(Pending { prefix: address, status: AddressStatus::Tentative });
+        } else {
+            iface.addresses.push(address);
+        }
         Ok(())
-    })
+    })?;
+    let iface = inner.config().interface(id).cloned().ok_or(Error::Closed)?;
+    if let Some(link) = iface.state.link.as_ref() {
+        link::address::begin(inner, &iface, link, addr, probe, inner.time());
+    }
+    Ok(())
 }
 
 /// Takes an address from the interface `id`.
 pub(crate) fn remove_address(inner: &Inner, id: u32, addr: IpAddr) -> Result<()> {
     change_interface(inner, id, |iface| {
-        let before = iface.addresses.len();
+        let before = iface.addresses.len() + iface.pending.len();
         iface.addresses.retain(|prefix| prefix.addr() != addr);
-        if iface.addresses.len() == before { Err(Error::AddressNotAvailable) } else { Ok(()) }
-    })
+        iface.pending.retain(|pending| pending.prefix.addr() != addr);
+        if iface.addresses.len() + iface.pending.len() == before { Err(Error::AddressNotAvailable) } else { Ok(()) }
+    })?;
+    let iface = inner.config().interface(id).cloned().ok_or(Error::Closed)?;
+    if let Some(link) = iface.state.link.as_ref() {
+        link.probing.forget(addr);
+    }
+    Ok(())
 }
 
 /// A connection as [`Stack::connections`] lists it.
@@ -780,6 +841,7 @@ impl Interface {
             offload: Offload::default(),
             any_address: false,
             proxy: Vec::new(),
+            conflict_detection: true,
         }
     }
 
@@ -806,6 +868,12 @@ impl Interface {
 
     /// Gives the interface an address. The prefix of the address is on the link: the stack
     /// routes it to this interface.
+    ///
+    /// On an Ethernet interface the address is not in use at once: the interface first
+    /// looks whether another host on the link has it, which takes about a second for an
+    /// IPv6 address and several for an IPv4 address. [`Interface::address_status`] tells how
+    /// far that is. An interface that was set up without that check uses the address from
+    /// this call on.
     pub fn add_address(&self, address: Prefix) -> Result<()> {
         add_address(&self.stack.inner, self.id, address)
     }
@@ -818,6 +886,16 @@ impl Interface {
     /// The addresses of the interface that are in use.
     pub fn addresses(&self) -> Vec<Prefix> {
         self.iface().map(|iface| iface.addresses.clone()).unwrap_or_default()
+    }
+
+    /// How far an address that the interface was given is in use; `None` for an address
+    /// it was not given.
+    pub fn address_status(&self, addr: IpAddr) -> Option<AddressStatus> {
+        let iface = self.iface().ok()?;
+        if iface.addresses.iter().any(|prefix| prefix.addr() == addr) {
+            return Some(AddressStatus::Assigned);
+        }
+        iface.pending.iter().find(|pending| pending.prefix.addr() == addr).map(|pending| pending.status)
     }
 
     /// The hardware address of an Ethernet interface.

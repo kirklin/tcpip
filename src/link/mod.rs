@@ -1,5 +1,5 @@
-//! The link layer of Ethernet interfaces: frames in and out, the neighbors on the link, and
-//! the timers of that.
+//! The link layer of Ethernet interfaces: frames in and out, the neighbors on the link, the
+//! addresses the interface is taking into use, and the timers of all of that.
 
 pub(crate) mod address;
 pub(crate) mod neighbor;
@@ -22,11 +22,12 @@ use crate::wire::ethernet::{self, Address, ethertype};
 /// What an Ethernet interface keeps for as long as it lives.
 pub(crate) struct Link {
     pub neighbors: neighbor::Cache,
+    pub probing: address::Probing,
 }
 
 impl Link {
     pub fn new(key: Key) -> Link {
-        Link { neighbors: neighbor::Cache::new(key) }
+        Link { neighbors: neighbor::Cache::new(key), probing: address::Probing::default() }
     }
 }
 
@@ -42,6 +43,8 @@ impl std::fmt::Debug for Link {
 pub(crate) enum Event {
     /// The entry of a neighbor asks again, or gives up.
     Neighbor { iface: u32, addr: IpAddr },
+    /// An address that is being taken into use is probed or announced once more.
+    Address { iface: u32, addr: IpAddr },
 }
 
 /// The events of the link layer of a stack, by when they are due.
@@ -105,6 +108,11 @@ pub(crate) fn expire(context: &mut Context<'_>) {
             Event::Neighbor { iface, addr } => {
                 if let Some(iface) = config.interface(iface) {
                     neighbor::expire(context, iface, addr);
+                }
+            }
+            Event::Address { iface, addr } => {
+                if let Some(iface) = config.interface(iface) {
+                    address::expire(context, iface, addr);
                 }
             }
         }

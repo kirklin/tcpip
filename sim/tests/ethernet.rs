@@ -1,4 +1,5 @@
-//! An Ethernet interface: frames and the neighbors on the link.
+//! An Ethernet interface: frames, the neighbors on the link, and the addresses the interface
+//! takes into use.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -6,7 +7,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tcpip::wire::ethernet::{Address, Header, ethertype};
 use tcpip::wire::{arp, ndp, protocol};
-use tcpip::{Datagram, DropReason, Error, Interface, Local, UdpOptions};
+use tcpip::{AddressStatus, Datagram, DropReason, Error, Instant, Interface, Local, UdpOptions};
 use tcpip_sim::Script;
 use tcpip_sim::packet::{self, Transport, udp};
 
@@ -22,9 +23,13 @@ fn drops(script: &Script, reason: DropReason) -> u64 {
     script.stack.stats().dropped(reason)
 }
 
-/// A stack on an Ethernet interface.
+/// A stack on an Ethernet interface that uses its addresses from the start, after it has
+/// said that it has them.
 fn script() -> Script {
-    Script::with(Interface::ethernet(OWN))
+    let mut script = Script::with(Interface::ethernet(OWN).conflict_detection(false));
+    script.sleep(Duration::from_secs(3));
+    while script.next_sent().is_some() {}
+    script
 }
 
 /// The frames the stack has sent since the script last looked: the header of each, and what
@@ -329,7 +334,7 @@ fn a_datagram_that_names_a_hardware_address_goes_there_unasked() {
 #[test]
 fn an_interface_that_stands_in_for_prefixes_answers_for_their_addresses() {
     let proxy = ["192.0.2.0/24".parse().unwrap(), "2001:db8::/64".parse().unwrap()];
-    let mut script = Script::with(Interface::ethernet(OWN).any_address(true).proxy(proxy));
+    let mut script = Script::with(Interface::ethernet(OWN).conflict_detection(false).any_address(true).proxy(proxy));
     script.sleep(Duration::from_secs(3));
     while script.next_sent().is_some() {}
     // A host asks for another address of the prefix: it is given the interface's.
@@ -369,4 +374,140 @@ fn an_interface_that_stands_in_for_prefixes_answers_for_their_addresses() {
     socket.try_send(&[datagram.reply(Bytes::from_static(b"from it"))]).unwrap();
     let sent = frames(&mut script);
     assert_eq!((sent.len(), sent[0].0.dst, packet::parse(&sent[0].1).src), (1, PEER, "192.0.2.7".parse().unwrap()));
+}
+
+#[test]
+fn an_ipv4_address_is_probed_and_announced_before_it_is_used() {
+    let mut script = Script::with_stack(tcpip::Stack::builder().seed([7; 32]), Interface::ethernet(OWN));
+    let own: IpAddr = Script::local_v4();
+    assert_eq!(script.interface.address_status(own), Some(AddressStatus::Tentative));
+    assert!(!script.interface.addresses().iter().any(|prefix| prefix.addr() == own));
+    // While it looks, the interface does not answer for the address and takes nothing
+    // that is sent to it.
+    let ask = arp_packet(arp::Operation::Request, (PEER, "10.0.0.2"), (Address::default(), "10.0.0.1"));
+    script.inject(&packet::arp(Address::BROADCAST, &ask));
+    script.inject(&packet::in_frame(OWN, PEER, &udp(addr("10.0.0.2:4000"), addr("10.0.0.1:53"), b"too early")));
+    assert_eq!(drops(&script, DropReason::NotLocal), 1);
+    // Three questions from no address, a second or two apart after a start of up to a
+    // second; two seconds after the last one the address is the interface's, which says so
+    // twice.
+    script.run_until(Instant::from_secs(12));
+    let mut probes = Vec::new();
+    let mut claims = Vec::new();
+    while let Some((at, sent)) = script.next_sent() {
+        let (header, payload) = sent.ethernet();
+        if header.ethertype != ethertype::ARP {
+            continue;
+        }
+        let packet = arp::Packet::parse(payload).unwrap();
+        assert_eq!((header.dst, packet.operation, packet.target_protocol), (Address::BROADCAST, arp::Operation::Request, Ipv4Addr::new(10, 0, 0, 1)));
+        if packet.sender_protocol.is_unspecified() { probes.push(at.as_millis()) } else { claims.push(at.as_millis()) }
+    }
+    assert_eq!((probes.len(), claims.len()), (3, 2), "{probes:?} {claims:?}");
+    assert!(probes[0] <= 1000 && (1000..=2000).contains(&(probes[1] - probes[0])) && (1000..=2000).contains(&(probes[2] - probes[1])), "{probes:?}");
+    assert_eq!((claims[0] - probes[2], claims[1] - claims[0]), (2000, 2000));
+    assert_eq!(script.interface.address_status(own), Some(AddressStatus::Assigned));
+    assert!(script.interface.addresses().iter().any(|prefix| prefix.addr() == own));
+    script.inject(&packet::arp(Address::BROADCAST, &ask));
+    assert_eq!(arp_of(&frames(&mut script)[0]).operation, arp::Operation::Reply);
+    // Another host claims the address later: the interface says once more that it has it,
+    // no more than once in ten seconds, and keeps it.
+    let thief = arp_packet(arp::Operation::Request, (PEER, "10.0.0.1"), (Address::default(), "10.0.0.1"));
+    script.inject(&packet::arp(Address::BROADCAST, &thief));
+    let sent = frames(&mut script);
+    assert_eq!((sent.len(), arp_of(&sent[0]).sender_protocol, sent[0].0.dst), (1, Ipv4Addr::new(10, 0, 0, 1), Address::BROADCAST));
+    script.inject(&packet::arp(Address::BROADCAST, &thief));
+    assert!(frames(&mut script).is_empty());
+    script.sleep(Duration::from_secs(10));
+    script.inject(&packet::arp(Address::BROADCAST, &thief));
+    assert_eq!(frames(&mut script).len(), 1);
+    assert_eq!(script.interface.address_status(own), Some(AddressStatus::Assigned));
+}
+
+#[test]
+fn an_address_that_another_host_has_is_not_used() {
+    for by_probe in [false, true] {
+        let mut script = Script::with_stack(tcpip::Stack::builder().seed([8; 32]), Interface::ethernet(OWN));
+        script.sleep(Duration::from_millis(1100));
+        // Another host answers that it has the address, or is asking for it too.
+        let other = if by_probe {
+            arp_packet(arp::Operation::Request, (PEER, "0.0.0.0"), (Address::default(), "10.0.0.1"))
+        } else {
+            arp_packet(arp::Operation::Reply, (PEER, "10.0.0.1"), (OWN, "0.0.0.0"))
+        };
+        script.inject(&packet::arp(Address::BROADCAST, &other));
+        assert_eq!(script.interface.address_status(Script::local_v4()), Some(AddressStatus::Duplicate));
+        script.sleep(Duration::from_secs(15));
+        let claimed = frames(&mut script).iter().filter(|(header, _)| header.ethertype == ethertype::ARP).any(|frame| arp_of(frame).sender_protocol == Ipv4Addr::new(10, 0, 0, 1));
+        assert!(!claimed, "the interface never says that it has the address");
+        assert_eq!(script.interface.address_status(Script::local_v4()), Some(AddressStatus::Duplicate));
+        assert!(!script.interface.addresses().iter().any(|prefix| prefix.addr() == Script::local_v4()));
+        // It can be taken away and given again, to be looked for anew.
+        script.interface.remove_address(Script::local_v4()).unwrap();
+        assert_eq!(script.interface.address_status(Script::local_v4()), None);
+        script.interface.add_address("10.0.0.1/24".parse().unwrap()).unwrap();
+        script.sleep(Duration::from_secs(12));
+        assert_eq!(script.interface.address_status(Script::local_v4()), Some(AddressStatus::Assigned));
+    }
+}
+
+#[test]
+fn an_ipv6_address_is_asked_for_before_it_is_used() {
+    let mut script = Script::with_stack(tcpip::Stack::builder().seed([9; 32]), Interface::ethernet(OWN));
+    let own: Ipv6Addr = Script::LOCAL_V6.parse().unwrap();
+    assert_eq!(script.interface.address_status(own.into()), Some(AddressStatus::Tentative));
+    script.run_until(Instant::from_secs(3));
+    // One question for each of the two addresses, the given one and the one on the link:
+    // from no address, to the group of the address.
+    let mut asked = Vec::new();
+    while let Some((at, sent)) = script.next_sent() {
+        let (header, payload) = sent.ethernet();
+        if header.ethertype != ethertype::IPV6 {
+            continue;
+        }
+        let (src, dst, message) = ndp_of(&(header, payload.to_vec()));
+        let ndp::Message::NeighborSolicit { target, options } = message else { panic!("{message:?}") };
+        assert_eq!((src, dst, options.source_link), (IpAddr::V6(Ipv6Addr::UNSPECIFIED), IpAddr::V6(ndp::solicited_node(target)), None));
+        assert_eq!(header.dst, Address::of_ipv6_group(ndp::solicited_node(target)));
+        assert!(at.as_millis() <= 1000);
+        asked.push(target);
+    }
+    assert_eq!(asked.len(), 2, "two questions");
+    assert!(asked.contains(&own) && asked.iter().any(|target| target.segments()[0] == 0xfe80));
+    // A second after its question each address is the interface's.
+    assert_eq!(script.interface.address_status(own.into()), Some(AddressStatus::Assigned));
+    assert_eq!(script.interface.addresses().iter().filter(|prefix| !prefix.is_ipv4()).count(), 2);
+    // A host that asks whether the address is free is told that it is not, with everyone
+    // listening.
+    let probe = ndp::Message::NeighborSolicit { target: own, options: ndp::Options::default() };
+    let group = ndp::solicited_node(own);
+    script.inject(&packet::in_frame(Address::of_ipv6_group(group), PEER, &packet::ndp(Ipv6Addr::UNSPECIFIED, group, &probe)));
+    let sent = frames(&mut script);
+    let (src, dst, message) = ndp_of(&sent[0]);
+    assert_eq!((src, dst, sent[0].0.dst), (IpAddr::V6(own), "ff02::1".parse().unwrap(), Address([0x33, 0x33, 0, 0, 0, 1])));
+    assert!(matches!(message, ndp::Message::NeighborAdvert { solicited: false, overriding: true, .. }));
+}
+
+#[test]
+fn an_ipv6_address_that_another_host_has_is_not_used() {
+    for by_question in [false, true] {
+        let mut script = Script::with_stack(tcpip::Stack::builder().seed([10; 32]), Interface::ethernet(OWN));
+        let own: Ipv6Addr = Script::LOCAL_V6.parse().unwrap();
+        script.sleep(Duration::from_millis(1100));
+        let group = ndp::solicited_node(own);
+        let frame = if by_question {
+            // Another host asks for the same address.
+            let probe = ndp::Message::NeighborSolicit { target: own, options: ndp::Options::default() };
+            packet::in_frame(Address::of_ipv6_group(group), PEER, &packet::ndp(Ipv6Addr::UNSPECIFIED, group, &probe))
+        } else {
+            // Or says that it has it.
+            let advert = ndp::Message::NeighborAdvert { router: false, solicited: false, overriding: true, target: own, options: ndp::Options { target_link: Some(PEER), ..ndp::Options::default() } };
+            packet::in_frame(Address([0x33, 0x33, 0, 0, 0, 1]), PEER, &packet::ndp(own, "ff02::1".parse().unwrap(), &advert))
+        };
+        script.inject(&frame);
+        assert_eq!(script.interface.address_status(own.into()), Some(AddressStatus::Duplicate), "by a question: {by_question}");
+        script.sleep(Duration::from_secs(5));
+        assert_eq!(script.interface.address_status(own.into()), Some(AddressStatus::Duplicate));
+        assert!(!script.interface.addresses().iter().any(|prefix| prefix.addr() == IpAddr::V6(own)));
+    }
 }
