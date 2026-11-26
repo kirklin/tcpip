@@ -37,7 +37,7 @@ reasons! {
     /// The extension headers of an IPv6 packet are wrong or ask for something the stack does
     /// not do.
     ExtensionHeader,
-    /// The packet is for another host.
+    /// The packet is for another host and the interface does not forward.
     NotLocal,
     /// Nothing takes the protocol of the packet.
     Protocol,
@@ -49,6 +49,8 @@ reasons! {
     NoSocket,
     /// No route leads to the destination.
     NoRoute,
+    /// The packet ran out of hops.
+    HopLimit,
     /// The packet is larger than the link takes and may not be fragmented.
     TooBig,
     /// The output queue of the port is full.
@@ -159,6 +161,8 @@ pub struct IpCounts {
     /// Of those, the ones that were for the stack and went to what takes their protocol; a
     /// packet that arrived in fragments counts once.
     pub delivered: u64,
+    /// Packets passed on for other hosts; one that left in fragments counts for each.
+    pub forwarded: u64,
     /// Packets the stack itself sent.
     pub sent: u64,
     /// Fragments that arrived for the stack.
@@ -174,6 +178,7 @@ pub struct IpCounts {
 pub(crate) struct IpCounters {
     pub received: AtomicU64,
     pub delivered: AtomicU64,
+    pub forwarded: AtomicU64,
     pub sent: AtomicU64,
     pub fragments_received: AtomicU64,
     pub reassembled: AtomicU64,
@@ -274,6 +279,7 @@ impl Stats {
         IpCounts {
             received: read(&self.ip.received),
             delivered: read(&self.ip.delivered),
+            forwarded: read(&self.ip.forwarded),
             sent: read(&self.ip.sent),
             fragments_received: read(&self.ip.fragments_received),
             reassembled: read(&self.ip.reassembled),

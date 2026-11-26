@@ -1,6 +1,7 @@
 //! The IP layer: packets come in, are checked and sorted by where they go; packets go out
 //! with the header and the route they need.
 
+mod forward;
 pub(crate) mod icmp;
 pub(crate) mod reassembly;
 pub mod route;
@@ -19,7 +20,7 @@ use xtun_wire::{Checksum, Gso};
 use crate::address::{scope_v4, scope_v6, valid_source_v4, valid_source_v6};
 use crate::buffer::{Pool, Pressure};
 use crate::error::{Error, Result};
-use crate::link::neighbor::Neighbor;
+use crate::link::neighbor::{Neighbor, Sender};
 use crate::link::{self};
 use crate::port::{Data, Owner, Queued, Received};
 use crate::socket::raw;
@@ -254,7 +255,7 @@ fn input_v4<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8],
         context.inner.stats.ip.received.fetch_add(1, Ordering::Relaxed);
     }
     let Some(local) = classify(&context.config, iface, IpAddr::V4(header.dst)) else {
-        return context.dropped(DropReason::NotLocal);
+        return forward::forward(context, arrival, &data[..header.total_len]);
     };
     let packet = Packet {
         iface,
@@ -361,7 +362,7 @@ fn input_v6<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8],
         context.inner.stats.ip.received.fetch_add(1, Ordering::Relaxed);
     }
     let Some(local) = classify(&context.config, iface, IpAddr::V6(header.dst)) else {
-        return context.dropped(DropReason::NotLocal);
+        return forward::forward(context, arrival, data);
     };
     let mut packet = Packet {
         iface,
@@ -739,16 +740,16 @@ pub(crate) fn send(context: &mut Context<'_>, path: &Path, mut egress: Egress) -
     };
     let gso = egress.gso.map(|gso| Gso { header_len: (transport + transport_len) as u16, ..gso });
     let packet = Queued { head, body: std::mem::take(&mut egress.body), checksum, gso, charge: 0, owner: egress.owner.take() };
-    enqueue(context, path, egress.port, egress.counted, egress.link_dst, packet);
+    enqueue(context, path, egress.port, egress.counted, Sender::Stack, egress.link_dst, packet);
     Ok(())
 }
 
 /// Sends a packet with its IP header on its way along `path`: into the output queue of the
 /// port, or on an Ethernet interface to the link layer, which puts the hardware addresses in
 /// front and may have to ask for that of the next hop first.
-fn enqueue(context: &mut Context<'_>, path: &Path, port: usize, counted: bool, link_dst: Option<ethernet::Address>, packet: Queued) {
+fn enqueue(context: &mut Context<'_>, path: &Path, port: usize, counted: bool, sender: Sender, link_dst: Option<ethernet::Address>, packet: Queued) {
     if path.interface.link_address().is_some() {
-        return link::neighbor::transmit(context, path, port, counted, link_dst, packet);
+        return link::neighbor::transmit(context, path, port, counted, sender, link_dst, packet);
     }
     push(context, &path.interface, port, counted, packet);
 }
@@ -840,7 +841,7 @@ fn send_fragments(context: &mut Context<'_>, path: &Path, mut egress: Egress, li
         }
         let packet = Queued { head, body, checksum: Checksum::Valid, gso: None, charge: 0, owner: egress.owner.clone() };
         context.inner.stats.ip.fragments_sent.fetch_add(1, Ordering::Relaxed);
-        enqueue(context, path, egress.port, egress.counted, egress.link_dst, packet);
+        enqueue(context, path, egress.port, egress.counted, Sender::Stack, egress.link_dst, packet);
         at += len;
     }
     Ok(())
@@ -870,7 +871,7 @@ pub(crate) fn send_whole(context: &mut Context<'_>, path: &Path, packet: Bytes, 
     let body = SmallVec::from_iter([packet.slice(header_len..)]);
     let queued = Queued { head, body, checksum: Checksum::Valid, gso: None, charge: 0, owner: Some(owner) };
     context.inner.stats.ip.sent.fetch_add(1, Ordering::Relaxed);
-    enqueue(context, path, 0, false, None, queued);
+    enqueue(context, path, 0, false, Sender::Stack, None, queued);
     Ok(())
 }
 

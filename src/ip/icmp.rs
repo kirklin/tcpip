@@ -13,6 +13,7 @@ use xtun_wire::checksum::Sum;
 
 use super::{Context, Egress, Local, Packet, route, send};
 use crate::error::{Error, Result};
+use crate::link::neighbor::Sender;
 use crate::port::Owner;
 use crate::stats::DropReason;
 use crate::tcp::pmtu::Signal;
@@ -87,6 +88,10 @@ pub(crate) enum Problem {
     Port,
     /// A filter refused it.
     Prohibited,
+    /// It is larger than the next link takes, whose MTU this is.
+    TooBig(u32),
+    /// It ran out of hops.
+    Hops,
     /// Its fragments did not all arrive in time.
     Reassembly,
     /// Its header is wrong: an ICMPv6 code and the byte that is wrong.
@@ -124,9 +129,9 @@ pub(crate) fn error(context: &mut Context<'_>, packet: &Packet<'_>, problem: Pro
 /// Whether the sender of `packet` may be told of `problem` with it.
 pub(crate) fn answers(packet: &Packet<'_>, problem: Problem) -> bool {
     // A packet that went to many is not answered by all of them, except where the answer is
-    // what makes option processing work for groups.
+    // what makes path MTU discovery and option processing work for groups.
     let to_many = matches!(packet.local, Local::Broadcast | Local::Multicast) || packet.dst.is_multicast();
-    let excepted = packet.dst.is_ipv6() && matches!(problem, Problem::Parameter { code: ipv6::PROBLEM_OPTION, .. });
+    let excepted = packet.dst.is_ipv6() && matches!(problem, Problem::TooBig(_) | Problem::Parameter { code: ipv6::PROBLEM_OPTION, .. });
     !(to_many && !excepted) && answerable(packet) && !is_error(packet)
 }
 
@@ -211,6 +216,8 @@ fn report(context: &mut Context<'_>, packet: &About<'_>, problem: Problem) {
                 Problem::Protocol => Message::DestinationUnreachable { code: unreachable::PROTOCOL, mtu: 0 },
                 Problem::Port => Message::DestinationUnreachable { code: unreachable::PORT, mtu: 0 },
                 Problem::Prohibited => Message::DestinationUnreachable { code: unreachable::ADMINISTRATIVELY_PROHIBITED, mtu: 0 },
+                Problem::TooBig(mtu) => Message::DestinationUnreachable { code: unreachable::FRAGMENTATION_NEEDED, mtu: mtu.min(0xffff) as u16 },
+                Problem::Hops => Message::TimeExceeded { code: time_exceeded::HOPS },
                 Problem::Reassembly => Message::TimeExceeded { code: time_exceeded::REASSEMBLY },
                 Problem::Parameter { pointer, .. } => Message::ParameterProblem { code: 0, pointer: pointer.min(0xff) as u8 },
             };
@@ -226,6 +233,8 @@ fn report(context: &mut Context<'_>, packet: &About<'_>, problem: Problem) {
                 Problem::Host => Message::DestinationUnreachable { code: unreachable::ADDRESS },
                 Problem::Port => Message::DestinationUnreachable { code: unreachable::PORT },
                 Problem::Prohibited => Message::DestinationUnreachable { code: unreachable::ADMINISTRATIVELY_PROHIBITED },
+                Problem::TooBig(mtu) => Message::PacketTooBig { mtu },
+                Problem::Hops => Message::TimeExceeded { code: time_exceeded::HOPS },
                 Problem::Reassembly => Message::TimeExceeded { code: time_exceeded::REASSEMBLY },
                 // Nothing takes the protocol: the next header that names it is the problem.
                 Problem::Protocol => Message::ParameterProblem { code: ipv6::PROBLEM_NEXT_HEADER, pointer: packet.protocol_at },
@@ -382,11 +391,19 @@ fn to_transport(context: &mut Context<'_>, error: &Packet<'_>, quote: &[u8], sig
     }
 }
 
-/// Tells the connection or socket that sent the packet that begins with `quote` that it
-/// could not be handed to its next hop on the link: nobody there answers for the address.
-pub(crate) fn undeliverable(context: &mut Context<'_>, quote: &[u8]) {
-    let Some((_, src, _, _, _)) = quoted(quote) else { return };
-    signalled(context, (src, 64), quote, Signal::Soft(Error::HostUnreachable));
+/// Tells whoever sent the packet that begins with `quote` that it could not be handed to
+/// its next hop on the link: nobody there answers for the address. A packet of the stack
+/// itself is reported to the connection or socket that sent it; one that was passed on for
+/// another host, to that host if it may be told, through the port `port`.
+pub(crate) fn undeliverable(context: &mut Context<'_>, port: usize, quote: &[u8], sender: Sender) {
+    let Some((_, src, dst, _, _)) = quoted(quote) else { return };
+    match sender {
+        Sender::Stack => {
+            signalled(context, (src, 64), quote, Signal::Soft(Error::HostUnreachable));
+        }
+        Sender::Other { told: true } => error_quoted(context, src, dst, port, quote, Problem::Host),
+        Sender::Other { told: false } => {}
+    }
 }
 
 /// Hands `signal` about the packet that begins with `quote` to whoever sent it, as it came

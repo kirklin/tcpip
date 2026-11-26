@@ -71,6 +71,7 @@ pub struct InterfaceBuilder {
     ports: usize,
     offload: Offload,
     any_address: bool,
+    forwarding: bool,
     proxy: Vec<Prefix>,
     conflict_detection: bool,
     advertise: Option<RouterAdvertisements>,
@@ -135,6 +136,13 @@ impl InterfaceBuilder {
         self.any_address = any_address;
         self
     }
+
+    /// Whether packets that arrive on this interface for other hosts are sent on by the routes
+    /// of the stack.
+    pub fn forwarding(mut self, forwarding: bool) -> InterfaceBuilder {
+        self.forwarding = forwarding;
+        self
+    }
 }
 
 /// An interface as the configuration holds it.
@@ -145,6 +153,7 @@ pub(crate) struct Iface {
     pub mtu: usize,
     pub offload: Offload,
     pub any_address: bool,
+    pub forwarding: bool,
     /// The prefixes the interface answers for on its link.
     pub proxy: Vec<Prefix>,
     /// Whether the interface looks for conflicts before it uses an address.
@@ -265,6 +274,7 @@ impl Config {
             mtu: 65_535,
             offload: Offload { tcp_segments: true, udp_segments: true, checksum: true },
             any_address: false,
+            forwarding: false,
             proxy: Vec::new(),
             detect_conflicts: false,
             addresses: vec![Prefix::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8).expect("eight bits fit"), Prefix::host(IpAddr::V6(Ipv6Addr::LOCALHOST))],
@@ -686,6 +696,7 @@ impl Stack {
                 mtu: builder.mtu,
                 offload: builder.offload,
                 any_address: builder.any_address,
+                forwarding: builder.forwarding,
                 proxy: builder.proxy.clone(),
                 detect_conflicts: builder.conflict_detection,
                 addresses: Vec::new(),
@@ -957,6 +968,7 @@ impl Interface {
             ports: 1,
             offload: Offload::default(),
             any_address: false,
+            forwarding: false,
             proxy: Vec::new(),
             conflict_detection: true,
             advertise: None,

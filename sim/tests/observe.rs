@@ -68,7 +68,7 @@ fn every_layer_counts_what_passes_through_it() {
     script.collect();
     let stats = script.stack.stats();
     let ip = stats.ip();
-    assert_eq!((ip.received, ip.fragments_received, ip.reassembled, ip.delivered), (8, 3, 1, 6));
+    assert_eq!((ip.received, ip.fragments_received, ip.reassembled, ip.delivered, ip.forwarded), (8, 3, 1, 6, 0));
     assert_eq!((ip.fragments_sent, ip.sent), (2, 6), "an answer that left in two fragments, two ICMP messages, a SYN-ACK and two SYNs");
     let udp_counts = stats.udp();
     assert_eq!((udp_counts.received, udp_counts.sent), (1, 1));

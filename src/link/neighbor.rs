@@ -55,11 +55,22 @@ enum Phase {
     Probe,
 }
 
+/// Whose packet is on its way out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sender {
+    /// A connection or socket of the stack.
+    Stack,
+    /// Another host, whose packet the stack passes on; `told` says whether that host may be
+    /// sent an error about the packet.
+    Other { told: bool },
+}
+
 /// A packet that waits for the address of its neighbor.
 struct Parked {
     packet: Queued,
     port: usize,
     counted: bool,
+    sender: Sender,
     /// The memory counted for it while it waits.
     charge: usize,
 }
@@ -216,7 +227,7 @@ fn frame(context: &mut Context<'_>, iface: &Iface, port: usize, counted: bool, d
 /// Sends an IP packet to its next hop on an Ethernet interface: at once if the hardware
 /// address of the next hop is known or `link_dst` names one, and once the neighbor has
 /// answered otherwise.
-pub(crate) fn transmit(context: &mut Context<'_>, path: &ip::Path, port: usize, counted: bool, link_dst: Option<Address>, packet: Queued) {
+pub(crate) fn transmit(context: &mut Context<'_>, path: &ip::Path, port: usize, counted: bool, sender: Sender, link_dst: Option<Address>, packet: Queued) {
     let iface = &path.interface;
     if let Some(dst) = link_dst.or_else(|| fixed(iface, path.next_hop)) {
         return frame(context, iface, port, counted, dst, packet);
@@ -256,7 +267,7 @@ pub(crate) fn transmit(context: &mut Context<'_>, path: &ip::Path, port: usize, 
         context.dropped(DropReason::Neighbor);
     }
     context.inner.memory.charge(charge as u64);
-    state.parked.push_back(Parked { packet, port, counted, charge });
+    state.parked.push_back(Parked { packet, port, counted, sender, charge });
     if state.phase != Phase::Incomplete {
         state.phase = Phase::Incomplete;
         state.solicits = 1;
@@ -406,7 +417,7 @@ pub(crate) fn expire(context: &mut Context<'_>, iface: &Arc<Iface>, addr: IpAddr
                 for piece in &waiting.packet.body {
                     quote.extend_from_slice(piece);
                 }
-                icmp::undeliverable(context, &quote);
+                icmp::undeliverable(context, waiting.port, &quote, waiting.sender);
             }
         }
         Phase::Delay if neighbor.fresh(now) => {
@@ -490,7 +501,8 @@ pub(crate) fn ndp_input(context: &mut Context<'_>, packet: &Packet<'_>, message:
             // The answer goes to whoever asked, or to everyone if the asker has no address
             // yet.
             let options = ndp::Options { target_link: Some(own), ..ndp::Options::default() };
-            let advert = ndp::Message::NeighborAdvert { router: false, solicited: !src.is_unspecified(), overriding: true, target: *target, options };
+            let router = iface.forwarding;
+            let advert = ndp::Message::NeighborAdvert { router, solicited: !src.is_unspecified(), overriding: true, target: *target, options };
             let to = if src.is_unspecified() { crate::wire::mld::ALL_NODES } else { src };
             let link_dst = if src.is_unspecified() { None } else { packet.link_src };
             send_ndp(context, iface, *target, to, link_dst, &advert);
