@@ -24,7 +24,7 @@ pub const BATCH: usize = 64;
 /// A frame from a device.
 #[derive(Clone, Debug)]
 pub struct Received<'a> {
-    /// The bytes: an IP packet.
+    /// The bytes: an IP packet, or an Ethernet frame on an Ethernet interface.
     pub data: Data<'a>,
     /// How far the transport checksum is done.
     pub checksum: Checksum,

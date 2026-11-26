@@ -67,6 +67,7 @@ enum Stream {
     Fragment = 7,
     Cookie = 8,
     FastOpen = 9,
+    Interface = 10,
 }
 
 /// The keys of a stack.
@@ -90,6 +91,8 @@ pub struct Keys {
     pub cookie: Key,
     /// Fast Open cookies.
     pub fast_open: Key,
+    /// Stable interface identifiers of IPv6 addresses.
+    pub interface: Key,
 }
 
 fn generator(seed: [u8; 32], stream: Stream) -> ChaCha20Rng {
@@ -117,6 +120,7 @@ impl Keys {
             fragment: key(seed, Stream::Fragment),
             cookie: key(seed, Stream::Cookie),
             fast_open: key(seed, Stream::FastOpen),
+            interface: key(seed, Stream::Interface),
         }
     }
 }
@@ -191,7 +195,7 @@ mod tests {
         let keys = Keys::new([1; 32]);
         let all = [
             keys.tables, keys.sequence, keys.timestamp, keys.port_offset, keys.port_step, keys.flow_label, keys.fragment, keys.cookie,
-            keys.fast_open,
+            keys.fast_open, keys.interface,
         ];
         let hashes: HashSet<u64> = all.iter().map(|key| key.hash(b"the same bytes")).collect();
         assert_eq!(hashes.len(), all.len());

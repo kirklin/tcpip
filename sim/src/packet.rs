@@ -1,10 +1,11 @@
 //! Packets for tests: built field by field, and read back with every checksum checked.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use tcpip::Transmit;
 use tcpip::wire::tcp::{self, Flags};
-use tcpip::wire::{icmpv4, icmpv6, ipv4, ipv6, protocol, udp};
+use tcpip::wire::ethernet::{self, Address};
+use tcpip::wire::{arp, icmpv4, icmpv6, ipv4, ipv6, ndp, protocol, udp};
 use xtun_wire::checksum::{Sum, pseudo_v4, pseudo_v6};
 use xtun_wire::{Checksum, Gso};
 
@@ -137,6 +138,40 @@ pub fn udp_in(ip: &Ip, src_port: u16, dst_port: u16, data: &[u8]) -> Vec<u8> {
 /// A UDP datagram from `src` to `dst`.
 pub fn udp(src: SocketAddr, dst: SocketAddr, data: &[u8]) -> Vec<u8> {
     udp_in(&Ip::new(src.ip(), dst.ip(), protocol::UDP), src.port(), dst.port(), data)
+}
+
+/// The Ethernet frame from `src` to `dst` that carries `payload` of the type `ethertype`.
+pub fn frame(dst: Address, src: Address, ethertype: u16, payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0u8; ethernet::HEADER_LEN];
+    ethernet::Header { dst, src, ethertype }.emit(&mut frame);
+    frame.extend_from_slice(payload);
+    frame
+}
+
+/// The Ethernet frame from `src` to `dst` that carries the IP packet `packet`.
+pub fn in_frame(dst: Address, src: Address, packet: &[u8]) -> Vec<u8> {
+    let ethertype = if packet[0] >> 4 == 4 { ethernet::ethertype::IPV4 } else { ethernet::ethertype::IPV6 };
+    frame(dst, src, ethertype, packet)
+}
+
+/// The Ethernet frame to `dst` that carries an ARP packet, from the hardware address the
+/// packet names as its sender.
+pub fn arp(dst: Address, packet: &arp::Packet) -> Vec<u8> {
+    let mut payload = [0u8; arp::LEN];
+    packet.emit(&mut payload);
+    frame(dst, packet.sender_hardware, ethernet::ethertype::ARP, &payload)
+}
+
+/// The IPv6 packet from `src` to `dst` that carries a message of neighbor discovery, with
+/// all its hops left as such a message has to arrive.
+pub fn ndp(src: Ipv6Addr, dst: Ipv6Addr, message: &ndp::Message) -> Vec<u8> {
+    let mut ip = Ip::new(src.into(), dst.into(), protocol::ICMPV6);
+    ip.hop_limit = 255;
+    let mut payload = Vec::new();
+    message.emit(&mut payload);
+    let checksum = ip.pseudo(payload.len()).bytes(&payload).checksum();
+    payload[2..4].copy_from_slice(&checksum.to_be_bytes());
+    ip.build(&payload)
 }
 
 /// Cuts an IP packet whose header has neither options nor extension headers into fragments
@@ -439,5 +474,10 @@ impl Sent {
     /// The packet, read.
     pub fn parse(&self) -> Parsed {
         parse(&self.bytes)
+    }
+
+    /// The Ethernet header of a frame, and what the frame carries.
+    pub fn ethernet(&self) -> (ethernet::Header, &[u8]) {
+        (ethernet::Header::parse(&self.bytes).expect("an Ethernet header"), &self.bytes[ethernet::HEADER_LEN..])
     }
 }

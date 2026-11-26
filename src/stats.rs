@@ -20,6 +20,12 @@ macro_rules! reasons {
 }
 
 reasons! {
+    /// The frame is shorter than its link header, or the header is wrong.
+    LinkHeader,
+    /// The frame carries something other than IPv4, IPv6 or ARP.
+    LinkProtocol,
+    /// The frame is for another hardware address.
+    LinkAddress,
     /// The IP header is cut short or has a field that cannot be.
     IpHeader,
     /// The checksum of the IPv4 header is wrong.
@@ -60,6 +66,8 @@ reasons! {
     /// The fragments of the packet overlap, exceed the largest packet, or did not all arrive
     /// in time.
     Reassembly,
+    /// The neighbor did not answer, or too many packets wait for it.
+    Neighbor,
     /// The segment belongs to no connection.
     NoConnection,
     /// Everything the segment takes of the sequence space, its data or its FIN, has arrived

@@ -26,7 +26,7 @@ use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::{Mutex, RwLock};
 use crate::tcp::Local;
 use crate::tcp::pmtu::{self, Signal};
-use crate::wire::{protocol, udp};
+use crate::wire::{ethernet, protocol, udp};
 
 /// The first of the ports that the stack gives to sockets that name none (RFC 6335, section 6).
 const FIRST_EPHEMERAL: u16 = 49_152;
@@ -83,24 +83,28 @@ pub struct Datagram {
     /// and the last one possibly shorter: what a device hands over that joins datagrams, and
     /// what an application hands in to have them sent as one segment.
     pub segment_size: Option<u16>,
+    /// The hardware address it came from, on an Ethernet interface. A datagram to send that
+    /// names one goes to that hardware address without anyone being asked for it: a host
+    /// that has no address yet is answered this way.
+    pub link: Option<ethernet::Address>,
 }
 
 impl Datagram {
     /// A datagram with `payload` for `dst`, from wherever its socket sends.
     pub fn to(dst: SocketAddr, payload: Bytes) -> Datagram {
         let unspecified: IpAddr = if dst.is_ipv4() { std::net::Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
-        Datagram { src: SocketAddr::new(unspecified, 0), dst, payload, interface: None, tos: None, hop_limit: None, segment_size: None }
+        Datagram { src: SocketAddr::new(unspecified, 0), dst, payload, interface: None, tos: None, hop_limit: None, segment_size: None, link: None }
     }
 
     /// A datagram with `payload` from `src` to `dst`.
     pub fn new(src: SocketAddr, dst: SocketAddr, payload: Bytes) -> Datagram {
-        Datagram { src, dst, payload, interface: None, tos: None, hop_limit: None, segment_size: None }
+        Datagram { src, dst, payload, interface: None, tos: None, hop_limit: None, segment_size: None, link: None }
     }
 
     /// The answer to this datagram: `payload` from where this one went to where it came from,
-    /// back through the interface it arrived on.
+    /// back through the interface it arrived on, to the hardware address it came from.
     pub fn reply(&self, payload: Bytes) -> Datagram {
-        Datagram { src: self.dst, dst: self.src, payload, interface: self.interface, tos: None, hop_limit: None, segment_size: None }
+        Datagram { src: self.dst, dst: self.src, payload, interface: self.interface, tos: None, hop_limit: None, segment_size: None, link: self.link }
     }
 
     /// The payloads of the datagrams this one stands for: its own, or the pieces of
@@ -340,7 +344,7 @@ pub(crate) fn input(context: &mut Context<'_>, packet: &Packet<'_>) {
     if verify && !checksum_ok(packet, &transport[..udp::HEADER_LEN], len, sum.expect("a datagram to verify was summed")) {
         return context.dropped(DropReason::TransportChecksum);
     }
-    let datagram = Datagram { src, dst, payload, interface: Some(packet.iface.id), tos: Some(packet.tos), hop_limit: Some(packet.hop_limit), segment_size };
+    let datagram = Datagram { src, dst, payload, interface: Some(packet.iface.id), tos: Some(packet.tos), hop_limit: Some(packet.hop_limit), segment_size, link: packet.link_src };
     // Datagrams from one address and port always reach the same receive end.
     let end = (socket.key.hash_one(src) % socket.ends.len() as u64) as usize;
     if socket.ends[end].push(&inner.memory, datagram, charge, &mut context.wakers) {
@@ -437,6 +441,7 @@ pub(crate) fn send(context: &mut Context<'_>, socket: &Shared, datagram: &Datagr
         egress.checksum = Checksum::Partial { start: 0, offset: 6 };
         egress.gso = gso;
         egress.owner = (!iface.is_loopback()).then(|| Owner::Socket(socket.budget.clone()));
+        egress.link_dst = datagram.link;
         inner.stats.udp.sent.fetch_add(1, Ordering::Relaxed);
         Ok(egress)
     };

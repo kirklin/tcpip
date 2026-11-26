@@ -182,9 +182,12 @@ fn find_path(context: &mut Context<'_>, conn: &mut Tcb) -> Option<Path> {
     if let Some((path, version)) = &conn.path
         && *version == context.config.version
     {
+        // The connection keeps what the interface knows of the next hop with its path.
+        path.attach(context.now);
         return Some(path.clone());
     }
     let path = ip::route(&context.config, conn.tuple.remote.ip(), Some(conn.tuple.local.ip()), None).ok()?;
+    path.attach(context.now);
     conn.path = Some((path.clone(), context.config.version));
     // The interface may be another one, or have another MTU than before.
     conn.follow_interface(path.mtu());

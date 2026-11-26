@@ -9,6 +9,7 @@ pub mod buffer;
 pub mod drive;
 pub mod error;
 pub mod ip;
+mod link;
 pub mod port;
 pub mod random;
 pub mod socket;

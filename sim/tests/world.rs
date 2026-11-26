@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tcpip::tcp::Algorithm;
+use tcpip::wire::ethernet::Address;
 use tcpip::{DropReason, Error, Instant, Interface, InterfaceBuilder, ListenOptions, Local, Offload, Route, Stack, TcpListener, TcpOptions, TcpStream};
 use tcpip_sim::{Link, World};
 
@@ -339,4 +340,23 @@ fn the_same_seed_gives_the_same_run() {
     };
     assert_eq!(run(7), run(7));
     assert_ne!(run(7), run(8));
+}
+
+/// The interface of a host on an Ethernet.
+fn on_ethernet(host: u8) -> InterfaceBuilder {
+    Interface::ethernet(Address([2, 0, 0, 0, 0, host]))
+}
+
+#[test]
+fn two_hosts_on_an_ethernet_find_each_other() {
+    // A link that loses frames: the questions for hardware addresses get lost like
+    // everything else, and are asked again.
+    let link = Link { loss: 20_000, mtu: 1514, ..Link::with_delay(ms(5)) };
+    let outcome = transfer_through(&on_ethernet, 31, link.clone(), link, 2 << 20, 1 << 20, Duration::from_secs(600), TcpOptions::default());
+    for stack in [&outcome.stacks.0, &outcome.stacks.1] {
+        // Connections that make progress show that the neighbor is there: whatever waited
+        // for a neighbor waited at the start, and nothing was given up.
+        assert_eq!(stack.stats().dropped(DropReason::Neighbor), 0);
+        assert_eq!(stack.stats().dropped(DropReason::LinkAddress) + stack.stats().dropped(DropReason::LinkHeader), 0);
+    }
 }

@@ -1,0 +1,156 @@
+//! The link layer of Ethernet interfaces: frames in and out, the neighbors on the link, and
+//! the timers of that.
+
+pub(crate) mod address;
+pub(crate) mod neighbor;
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::sync::{Arc, PoisonError};
+
+use xtun_wire::{Checksum, Gso};
+
+use crate::ip::Context;
+use crate::random::Key;
+use crate::stack::{Iface, Inner};
+use crate::stats::DropReason;
+use crate::sync::Mutex;
+use crate::sync::atomic::{AtomicU64, Ordering};
+use crate::time::Instant;
+use crate::wire::ethernet::{self, Address, ethertype};
+
+/// What an Ethernet interface keeps for as long as it lives.
+pub(crate) struct Link {
+    pub neighbors: neighbor::Cache,
+}
+
+impl Link {
+    pub fn new(key: Key) -> Link {
+        Link { neighbors: neighbor::Cache::new(key) }
+    }
+}
+
+impl std::fmt::Debug for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Link").field("neighbors", &self.neighbors.len()).finish()
+    }
+}
+
+/// Something the link layer has to do at a later moment. An event that has lost its reason by
+/// then finds that out when it comes due.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Event {
+    /// The entry of a neighbor asks again, or gives up.
+    Neighbor { iface: u32, addr: IpAddr },
+}
+
+/// The events of the link layer of a stack, by when they are due.
+pub(crate) struct Timers {
+    queue: Mutex<BTreeMap<(Instant, u64), Event>>,
+    /// Counts the events, to tell those of one moment apart.
+    count: AtomicU64,
+    /// When the first event is due, in nanoseconds; the largest number while there is none.
+    next: AtomicU64,
+}
+
+impl Timers {
+    pub fn new() -> Timers {
+        Timers { queue: Mutex::new(BTreeMap::new()), count: AtomicU64::new(0), next: AtomicU64::new(u64::MAX) }
+    }
+
+    /// When the first event is due.
+    pub fn next(&self) -> Option<Instant> {
+        match self.next.load(Ordering::Acquire) {
+            u64::MAX => None,
+            nanos => Some(Instant::from_nanos(nanos)),
+        }
+    }
+}
+
+/// Has `event` happen at `at`. Whoever sleeps until the next timer of the stack is woken if
+/// this one comes before it.
+pub(crate) fn schedule(inner: &Inner, at: Instant, event: Event) {
+    let timers = &inner.link_timers;
+    let mut queue = timers.queue.lock().unwrap_or_else(PoisonError::into_inner);
+    let earlier = queue.keys().next().is_none_or(|(first, _)| at < *first);
+    queue.insert((at, timers.count.fetch_add(1, Ordering::Relaxed)), event);
+    if earlier {
+        timers.next.store(at.as_nanos(), Ordering::Release);
+        drop(queue);
+        inner.ring_alarm();
+    }
+}
+
+/// Does what the link layer has due by now.
+pub(crate) fn expire(context: &mut Context<'_>) {
+    let inner = context.inner;
+    let timers = &inner.link_timers;
+    loop {
+        if timers.next().is_none_or(|next| next > context.now) {
+            return;
+        }
+        let event = {
+            let mut queue = timers.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            let due = queue.first_key_value().filter(|((at, _), _)| *at <= context.now).map(|(key, event)| (*key, *event));
+            if let Some((key, _)) = due {
+                queue.remove(&key);
+            }
+            timers.next.store(queue.keys().next().map_or(u64::MAX, |(at, _)| at.as_nanos()), Ordering::Release);
+            due.map(|(_, event)| event)
+        };
+        let Some(event) = event else { return };
+        // The interface as it is now: an event may have changed it for the next one.
+        let config = inner.config();
+        match event {
+            Event::Neighbor { iface, addr } => {
+                if let Some(iface) = config.interface(iface) {
+                    neighbor::expire(context, iface, addr);
+                }
+            }
+        }
+    }
+}
+
+/// What a frame holds for the IP layer: the packet, the hardware address it came from, and
+/// how far its checksum is done and how it is to be cut, counted from the packet's start.
+pub(crate) type Inbound<'a> = (&'a [u8], Address, Checksum, Option<Gso>);
+
+/// Takes a frame that arrived on an Ethernet interface. What it holds for the link layer is
+/// handled here; an IP packet is handed back.
+pub(crate) fn input<'f>(context: &mut Context<'_>, iface: &Arc<Iface>, port: usize, frame: &'f [u8], checksum: Checksum, gso: Option<Gso>) -> Option<Inbound<'f>> {
+    let Ok(header) = ethernet::Header::parse(frame) else {
+        context.dropped(DropReason::LinkHeader);
+        return None;
+    };
+    let own = iface.link_address().expect("an Ethernet interface has a hardware address");
+    if header.dst != own && !header.dst.is_multicast() {
+        context.dropped(DropReason::LinkAddress);
+        return None;
+    }
+    let payload = &frame[ethernet::HEADER_LEN..];
+    match header.ethertype {
+        ethertype::ARP => {
+            neighbor::arp_input(context, iface, port, payload);
+            None
+        }
+        ethertype::IPV4 | ethertype::IPV6 => {
+            // What the device counted from the start of the frame counts from the start of
+            // the packet from here on.
+            let link = ethernet::HEADER_LEN as u16;
+            let checksum = match checksum {
+                Checksum::Partial { start, offset } if start >= link => Checksum::Partial { start: start - link, offset },
+                Checksum::Partial { .. } => {
+                    context.dropped(DropReason::LinkHeader);
+                    return None;
+                }
+                other => other,
+            };
+            let gso = gso.map(|gso| Gso { header_len: gso.header_len.saturating_sub(link), ..gso });
+            Some((payload, header.src, checksum, gso))
+        }
+        _ => {
+            context.dropped(DropReason::LinkProtocol);
+            None
+        }
+    }
+}

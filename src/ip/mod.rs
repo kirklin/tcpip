@@ -8,7 +8,7 @@ pub mod route;
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError};
 use std::task::Waker;
 
 use bytes::Bytes;
@@ -19,6 +19,8 @@ use xtun_wire::{Checksum, Gso};
 use crate::address::{scope_v4, scope_v6, valid_source_v4, valid_source_v6};
 use crate::buffer::{Pool, Pressure};
 use crate::error::{Error, Result};
+use crate::link::neighbor::Neighbor;
+use crate::link::{self};
 use crate::port::{Data, Owner, Queued, Received};
 use crate::socket::raw;
 use crate::stack::{Config, Iface, Inner};
@@ -27,7 +29,7 @@ use crate::tcp::demux::Batch;
 use crate::tcp::shard::ShardGuard;
 use crate::time::Instant;
 use crate::udp;
-use crate::wire::{self, ipv4, ipv6, protocol};
+use crate::wire::{self, ethernet, ipv4, ipv6, protocol};
 
 /// How many packets that the stack itself answers with may wait in the output queue of a
 /// port.
@@ -80,7 +82,7 @@ impl<'s> Context<'s> {
         while let Some(packet) = self.looped.pop_front() {
             let loopback = self.config.loopback().clone();
             let origin = Origin::Handed { bytes: &packet.bytes, memory: packet.memory };
-            let arrival = Arrival { iface: &loopback, port: 0, origin, checksum: packet.checksum, gso: packet.gso, reassembled: false };
+            let arrival = Arrival { iface: &loopback, port: 0, origin, checksum: packet.checksum, gso: packet.gso, link_src: None, reassembled: false };
             let mut batch = Batch::new();
             input_packet(&mut self, arrival, &packet.bytes, &mut batch);
             batch.run(&mut self);
@@ -133,6 +135,8 @@ pub(crate) struct Packet<'a> {
     pub checksum: Checksum,
     pub gso: Option<Gso>,
     pub local: Local,
+    /// The hardware address the frame came from, on an Ethernet interface.
+    pub link_src: Option<ethernet::Address>,
 }
 
 impl<'a> Packet<'a> {
@@ -193,8 +197,14 @@ pub(crate) fn input_frame<'f>(context: &mut Context<'_>, iface: &'f Arc<Iface>, 
     };
     iface.state.counters.received(data.len());
     context.inner.stats.total.received(data.len());
-    let arrival = Arrival { iface, port, origin, checksum: frame.checksum, gso: frame.gso, reassembled: false };
-    input_packet(context, arrival, data, batch);
+    let arrival = Arrival { iface, port, origin, checksum: frame.checksum, gso: frame.gso, link_src: None, reassembled: false };
+    if iface.link_address().is_none() {
+        return input_packet(context, arrival, data, batch);
+    }
+    // An Ethernet frame: what it holds for the link layer stays there.
+    if let Some((packet, link_src, checksum, gso)) = link::input(context, iface, port, data, frame.checksum, frame.gso) {
+        input_packet(context, Arrival { checksum, gso, link_src: Some(link_src), ..arrival }, packet, batch);
+    }
 }
 
 /// How a packet arrived.
@@ -205,6 +215,7 @@ struct Arrival<'f> {
     origin: Origin<'f>,
     checksum: Checksum,
     gso: Option<Gso>,
+    link_src: Option<ethernet::Address>,
     /// Whether the packet was put together from fragments, whose arrival was counted.
     reassembled: bool,
 }
@@ -226,7 +237,7 @@ fn header_error(error: wire::Error) -> DropReason {
 }
 
 fn input_v4<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8], batch: &mut Batch<'f>) {
-    let Arrival { iface, port, origin, checksum, gso, reassembled } = arrival;
+    let Arrival { iface, port, origin, checksum, gso, link_src, reassembled } = arrival;
     // Packets of the stack to itself were never on a wire.
     let header = match ipv4::Header::parse(data, !iface.is_loopback()) {
         Ok(header) => header,
@@ -259,6 +270,7 @@ fn input_v4<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8],
         checksum,
         gso,
         local,
+        link_src,
     };
     if header.is_fragment() {
         let payload = packet.payload();
@@ -306,7 +318,7 @@ fn fragment_in(context: &mut Context<'_>, packet: &Packet<'_>, key: reassembly::
             // device checked those of the fragments at most.
             let bytes = Bytes::from(whole);
             let origin = Origin::Handed { bytes: &bytes, memory: bytes.len() };
-            let arrival = Arrival { iface: packet.iface, port: packet.port, origin, checksum: Checksum::Unverified, gso: None, reassembled: true };
+            let arrival = Arrival { iface: packet.iface, port: packet.port, origin, checksum: Checksum::Unverified, gso: None, link_src: packet.link_src, reassembled: true };
             let mut batch = Batch::new();
             input_packet(context, arrival, &bytes, &mut batch);
             batch.run(context);
@@ -336,7 +348,7 @@ pub(crate) fn expire_fragments(context: &mut Context<'_>) {
 }
 
 fn input_v6<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8], batch: &mut Batch<'f>) {
-    let Arrival { iface, port, origin, checksum, gso, reassembled } = arrival;
+    let Arrival { iface, port, origin, checksum, gso, link_src, reassembled } = arrival;
     let header = match ipv6::Header::parse(data) {
         Ok(header) => header,
         Err(error) => return context.dropped(header_error(error)),
@@ -365,6 +377,7 @@ fn input_v6<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8],
         checksum,
         gso,
         local,
+        link_src,
     };
     let upper = match ipv6::walk(data, &header) {
         Ok(upper) => upper,
@@ -418,7 +431,7 @@ fn classify(config: &Config, iface: &Iface, dst: IpAddr) -> Option<Local> {
     match dst {
         IpAddr::V4(v4) if config.is_broadcast(v4) => return Some(Local::Broadcast),
         IpAddr::V4(v4) if v4 == wire::igmp::ALL_HOSTS => return Some(Local::Multicast),
-        IpAddr::V6(v6) if v6 == wire::mld::ALL_NODES => return Some(Local::Multicast),
+        IpAddr::V6(v6) if v6 == wire::mld::ALL_NODES || iface.solicited(v6) => return Some(Local::Multicast),
         _ => {}
     }
     if iface.any_address && !dst.is_multicast() { Some(Local::Any) } else { None }
@@ -453,12 +466,15 @@ pub(crate) struct Path {
     pub next_hop: IpAddr,
     /// The address it comes from.
     pub src: IpAddr,
+    /// What an Ethernet interface knows of the next hop, from the first packet that goes
+    /// this way on: whoever keeps the path keeps the neighbor with it.
+    pub neighbor: OnceLock<Arc<Neighbor>>,
 }
 
 impl Path {
     /// The way out through `interface` to `next_hop` on its link, from `src`.
     pub fn on(interface: Arc<Iface>, next_hop: IpAddr, src: IpAddr) -> Path {
-        Path { interface, next_hop, src }
+        Path { interface, next_hop, src, neighbor: OnceLock::new() }
     }
 
     /// The largest packet the interface carries along this path.
@@ -469,6 +485,24 @@ impl Path {
     /// How many hops a packet on this path may travel when its sender names no number.
     pub fn hop_limit(&self) -> u8 {
         64
+    }
+
+    /// Looks up what an Ethernet interface knows of the next hop, for whoever keeps the path
+    /// and sends along it again and again.
+    pub fn attach(&self, now: Instant) {
+        if self.neighbor.get().is_none()
+            && let Some(link) = self.interface.state.link.as_ref()
+            && link::neighbor::fixed(&self.interface, self.next_hop).is_none()
+        {
+            self.neighbor.get_or_init(|| link.neighbors.entry(self.next_hop, now));
+        }
+    }
+
+    /// Notes that the next hop is reachable: something it passed on has been answered.
+    pub fn confirm(&self, now: Instant) {
+        if let Some(neighbor) = self.neighbor.get() {
+            neighbor.confirm(now);
+        }
     }
 }
 
@@ -557,6 +591,9 @@ pub(crate) struct Egress {
     /// The connection the packet belongs to, if it counts what it has waiting in the output
     /// queues.
     pub owner: Option<Owner>,
+    /// The hardware address the frame goes to on an Ethernet interface, where the sender
+    /// knows it: nobody is asked for it.
+    pub link_dst: Option<ethernet::Address>,
 }
 
 impl Egress {
@@ -579,6 +616,7 @@ impl Egress {
             port: 0,
             counted: false,
             owner: None,
+            link_dst: None,
         }
     }
 
@@ -662,10 +700,11 @@ pub(crate) fn send(context: &mut Context<'_>, path: &Path, mut egress: Egress) -
         }
         return send_fragments(context, path, egress, limit);
     }
-    let mut head: SmallVec<[u8; 128]> = SmallVec::from_elem(0, ip_len);
-    emit_header(context.inner, path, &egress, transport_len + body_len, &mut head);
+    let link = iface.link_len();
+    let mut head: SmallVec<[u8; 128]> = SmallVec::from_elem(0, link + ip_len);
+    emit_header(context.inner, path, &egress, transport_len + body_len, &mut head[link..]);
     head.extend_from_slice(&egress.header);
-    let transport = ip_len;
+    let transport = link + ip_len;
     let checksum = match egress.checksum {
         Checksum::Partial { start, offset } if iface.offload.checksum => Checksum::Partial { start: start + transport as u16, offset },
         Checksum::Partial { start, offset } => {
@@ -676,8 +715,18 @@ pub(crate) fn send(context: &mut Context<'_>, path: &Path, mut egress: Egress) -
     };
     let gso = egress.gso.map(|gso| Gso { header_len: (transport + transport_len) as u16, ..gso });
     let packet = Queued { head, body: std::mem::take(&mut egress.body), checksum, gso, charge: 0, owner: egress.owner.take() };
-    push(context, iface, egress.port, egress.counted, packet);
+    enqueue(context, path, egress.port, egress.counted, egress.link_dst, packet);
     Ok(())
+}
+
+/// Sends a packet with its IP header on its way along `path`: into the output queue of the
+/// port, or on an Ethernet interface to the link layer, which puts the hardware addresses in
+/// front and may have to ask for that of the next hop first.
+fn enqueue(context: &mut Context<'_>, path: &Path, port: usize, counted: bool, link_dst: Option<ethernet::Address>, packet: Queued) {
+    if path.interface.link_address().is_some() {
+        return link::neighbor::transmit(context, path, port, counted, link_dst, packet);
+    }
+    push(context, &path.interface, port, counted, packet);
 }
 
 /// Puts a packet into the output queue of a port of `iface`. `counted` says whether whoever
@@ -718,12 +767,13 @@ fn send_fragments(context: &mut Context<'_>, path: &Path, mut egress: Egress, li
     let transport_len = egress.header.len();
     let total = transport_len + egress.body_len();
     let id = context.inner.fragment_id(path.src, egress.dst);
+    let link = iface.link_len();
     // Where the next fragment starts: in the whole payload, and in the pieces of the body.
     let (mut at, mut piece, mut within) = (0, 0, 0);
     while at < total {
         let len = room.min(total - at);
         let more = at + len < total;
-        let mut head: SmallVec<[u8; 128]> = SmallVec::from_elem(0, headers);
+        let mut head: SmallVec<[u8; 128]> = SmallVec::from_elem(0, link + headers);
         match (path.src, egress.dst) {
             (IpAddr::V4(src), IpAddr::V4(dst)) => {
                 let mut header = ipv4::Header::new(src, dst, egress.protocol, len);
@@ -732,15 +782,15 @@ fn send_fragments(context: &mut Context<'_>, path: &Path, mut egress: Egress, li
                 header.id = id as u16;
                 header.more_fragments = more;
                 header.fragment_offset = at;
-                header.emit(&[], &mut head);
+                header.emit(&[], &mut head[link..]);
             }
             (IpAddr::V6(src), IpAddr::V6(dst)) => {
                 let mut header = ipv6::Header::new(src, dst, protocol::FRAGMENT, ipv6::FRAGMENT_LEN + len);
                 header.traffic_class = egress.tos;
                 header.hop_limit = egress.hop_limit.unwrap_or_else(|| path.hop_limit());
                 header.flow_label = egress.flow_label;
-                header.emit(&mut head);
-                ipv6::Fragment { next_header: egress.protocol, offset: at, more, id }.emit(&mut head[ipv6::HEADER_LEN..]);
+                header.emit(&mut head[link..]);
+                ipv6::Fragment { next_header: egress.protocol, offset: at, more, id }.emit(&mut head[link + ipv6::HEADER_LEN..]);
             }
             _ => unreachable!("a path has addresses of one family"),
         }
@@ -766,7 +816,7 @@ fn send_fragments(context: &mut Context<'_>, path: &Path, mut egress: Egress, li
         }
         let packet = Queued { head, body, checksum: Checksum::Valid, gso: None, charge: 0, owner: egress.owner.clone() };
         context.inner.stats.ip.fragments_sent.fetch_add(1, Ordering::Relaxed);
-        push(context, iface, egress.port, egress.counted, packet);
+        enqueue(context, path, egress.port, egress.counted, egress.link_dst, packet);
         at += len;
     }
     Ok(())
@@ -785,16 +835,18 @@ pub(crate) fn send_whole(context: &mut Context<'_>, path: &Path, packet: Bytes, 
         context.dropped(DropReason::TooBig);
         return Err(Error::MessageTooLong);
     }
-    let mut head: SmallVec<[u8; 128]> = SmallVec::from_slice(&packet[..header_len]);
+    let link = iface.link_len();
+    let mut head: SmallVec<[u8; 128]> = SmallVec::from_elem(0, link);
+    head.extend_from_slice(&packet[..header_len]);
     if packet[0] >> 4 == 4 {
-        head[10..12].copy_from_slice(&[0, 0]);
-        let checksum = Sum::ZERO.bytes(&head).checksum();
-        head[10..12].copy_from_slice(&checksum.to_be_bytes());
+        head[link + 10..link + 12].copy_from_slice(&[0, 0]);
+        let checksum = Sum::ZERO.bytes(&head[link..]).checksum();
+        head[link + 10..link + 12].copy_from_slice(&checksum.to_be_bytes());
     }
     let body = SmallVec::from_iter([packet.slice(header_len..)]);
     let queued = Queued { head, body, checksum: Checksum::Valid, gso: None, charge: 0, owner: Some(owner) };
     context.inner.stats.ip.sent.fetch_add(1, Ordering::Relaxed);
-    push(context, iface, 0, false, queued);
+    enqueue(context, path, 0, false, None, queued);
     Ok(())
 }
 

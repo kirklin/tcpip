@@ -403,6 +403,11 @@ pub(crate) fn on_ack(context: &mut Context<'_>, conn: &mut Tcb, ack: u64, seg: &
         conn.snd.queue.acknowledge(&context.inner.memory, ack.min(conn.snd.queue.end()));
         data_acked = conn.snd.queue.start() - data_before;
         conn.counted.bytes_acked += data_acked;
+        // What went out through the next hop has arrived: the next hop is reachable, and
+        // its interface need not ask it (RFC 4861, section 7.3.1).
+        if let Some((path, _)) = &conn.path {
+            path.confirm(context.now);
+        }
     }
     if !reports.blocks.is_empty() {
         let cut = conn.snd.records.bound(conn.record_limit());

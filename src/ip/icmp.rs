@@ -19,7 +19,7 @@ use crate::tcp::pmtu::Signal;
 use crate::tcp::{Tuple, demux};
 use crate::time::Instant;
 use crate::udp;
-use crate::wire::{icmpv4, icmpv6, ipv4, ipv6, protocol, tcp};
+use crate::wire::{icmpv4, icmpv6, ipv4, ipv6, ndp, protocol, tcp};
 
 /// How many errors a second the stack sends.
 const RATE: u64 = 1000;
@@ -382,6 +382,13 @@ fn to_transport(context: &mut Context<'_>, error: &Packet<'_>, quote: &[u8], sig
     }
 }
 
+/// Tells the connection or socket that sent the packet that begins with `quote` that it
+/// could not be handed to its next hop on the link: nobody there answers for the address.
+pub(crate) fn undeliverable(context: &mut Context<'_>, quote: &[u8]) {
+    let Some((_, src, _, _, _)) = quoted(quote) else { return };
+    signalled(context, (src, 64), quote, Signal::Soft(Error::HostUnreachable));
+}
+
 /// Hands `signal` about the packet that begins with `quote` to whoever sent it, as it came
 /// from the address `from.0` with `from.1` hops left. Returns whether there is such a sender.
 fn signalled(context: &mut Context<'_>, from: (IpAddr, u8), quote: &[u8], signal: Signal) -> bool {
@@ -445,6 +452,21 @@ pub(crate) fn input_v4(context: &mut Context<'_>, packet: &Packet<'_>) {
     }
 }
 
+/// Takes a message of neighbor discovery (RFC 4861). It counts only on a link where
+/// neighbors are to be found, and only if no router has passed it on: it arrives with all
+/// its hops left.
+fn neighbor_discovery(context: &mut Context<'_>, packet: &Packet<'_>) {
+    if packet.iface.link_address().is_none() || packet.hop_limit != 255 {
+        return context.dropped(DropReason::IcmpIgnored);
+    }
+    match ndp::Message::parse(packet.payload()) {
+        Ok(Some(message)) => crate::link::neighbor::ndp_input(context, packet, &message),
+        // A redirect: the stack keeps to its routes.
+        Ok(None) => context.dropped(DropReason::IcmpIgnored),
+        Err(_) => context.dropped(DropReason::TransportHeader),
+    }
+}
+
 /// Takes an ICMPv6 message that arrived for the stack.
 pub(crate) fn input_v6(context: &mut Context<'_>, packet: &Packet<'_>) {
     let (IpAddr::V6(src), IpAddr::V6(dst)) = (packet.src, packet.dst) else { return };
@@ -457,6 +479,9 @@ pub(crate) fn input_v6(context: &mut Context<'_>, packet: &Packet<'_>) {
         return context.dropped(DropReason::TransportChecksum);
     }
     context.inner.stats.icmp.received.fetch_add(1, Ordering::Relaxed);
+    if (icmpv6::kind::ROUTER_SOLICIT..=icmpv6::kind::REDIRECT).contains(&payload[0]) {
+        return neighbor_discovery(context, packet);
+    }
     let echoes = &context.inner.echoes;
     match message {
         icmpv6::Message::EchoRequest { id, seq } if packet.local != Local::Any => echo_reply(context, packet, id, seq),

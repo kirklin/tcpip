@@ -16,6 +16,7 @@ use crate::ip::icmp::Limiter;
 use crate::ip::reassembly::Reassembly;
 use crate::ip::route::{Hop, Routes};
 use crate::ip::{self, Context};
+use crate::link::{self, Link};
 use crate::port::{Port, PortState};
 use crate::random::{Key, Keys, Numbers};
 use crate::socket::icmp::{Echoes, IcmpSocket, Pings};
@@ -32,6 +33,7 @@ use crate::tcp::ports::Ports;
 use crate::tcp::shard::{Alarm, ConnId, ShardCell};
 use crate::tcp::{TcpOptions, Tuple, demux, fastopen, pmtu};
 use crate::time::Instant;
+use crate::wire::{ethernet, ndp};
 
 /// The interface that packets between local addresses pass through.
 pub(crate) const LOOPBACK: u32 = 0;
@@ -54,6 +56,8 @@ pub(crate) enum Kind {
     Loopback,
     /// A device of IP packets.
     Ip,
+    /// A device of Ethernet frames, with this hardware address.
+    Ethernet(ethernet::Address),
 }
 
 /// How an interface is set up: what [`Stack::add_interface`] takes.
@@ -64,9 +68,19 @@ pub struct InterfaceBuilder {
     ports: usize,
     offload: Offload,
     any_address: bool,
+    proxy: Vec<Prefix>,
 }
 
 impl InterfaceBuilder {
+    /// The prefixes an Ethernet interface that takes packets to every address stands in
+    /// for: whoever on the link asks for the hardware address of an address in one of them
+    /// is given that of the interface, so that what hosts on the link send to such
+    /// addresses arrives at the stack.
+    pub fn proxy(mut self, prefixes: impl IntoIterator<Item = Prefix>) -> InterfaceBuilder {
+        self.proxy = prefixes.into_iter().collect();
+        self
+    }
+
     /// The largest IP packet the interface carries; 1500 unless set.
     pub fn mtu(mut self, mtu: usize) -> InterfaceBuilder {
         self.mtu = mtu;
@@ -101,6 +115,8 @@ pub(crate) struct Iface {
     pub mtu: usize,
     pub offload: Offload,
     pub any_address: bool,
+    /// The prefixes the interface answers for on its link.
+    pub proxy: Vec<Prefix>,
     /// The addresses that are the interface's.
     pub addresses: Vec<Prefix>,
     pub state: Arc<IfaceState>,
@@ -111,6 +127,35 @@ impl Iface {
     pub fn is_loopback(&self) -> bool {
         self.kind == Kind::Loopback
     }
+
+    /// The hardware address of an Ethernet interface.
+    pub fn link_address(&self) -> Option<ethernet::Address> {
+        match self.kind {
+            Kind::Ethernet(address) => Some(address),
+            _ => None,
+        }
+    }
+
+    /// How long the link header of the interface is.
+    pub fn link_len(&self) -> usize {
+        match self.kind {
+            Kind::Ethernet(_) => ethernet::HEADER_LEN,
+            _ => 0,
+        }
+    }
+
+    /// Whether the interface listens to the IPv6 group `group` for one of its addresses: the
+    /// group that those who look for the hardware address of an address ask (RFC 4291,
+    /// section 2.7.1).
+    pub fn solicited(&self, group: Ipv6Addr) -> bool {
+        let of = |prefix: &Prefix| matches!(prefix.addr(), IpAddr::V6(addr) if ndp::solicited_node(addr) == group);
+        if self.addresses.iter().any(of) {
+            return true;
+        }
+        // An interface that stands in for prefixes listens for every address in them.
+        let any_solicited = ndp::solicited_node(group) == group;
+        any_solicited && self.any_address && self.proxy.iter().any(|prefix| !prefix.is_ipv4())
+    }
 }
 
 /// What lives as long as an interface does, whatever happens to its configuration.
@@ -118,6 +163,8 @@ impl Iface {
 pub(crate) struct IfaceState {
     pub ports: Box<[PortState]>,
     pub counters: Counters,
+    /// What an Ethernet interface knows of its link.
+    pub link: Option<Link>,
 }
 
 /// One state of the configuration. It is never changed: a change makes the next one.
@@ -140,13 +187,14 @@ pub(crate) struct Config {
 
 impl Config {
     fn new(keys: &Keys) -> Config {
-        let state = Arc::new(IfaceState { ports: Box::new([]), counters: Counters::default() });
+        let state = Arc::new(IfaceState { ports: Box::new([]), counters: Counters::default(), link: None });
         let loopback = Iface {
             id: LOOPBACK,
             kind: Kind::Loopback,
             mtu: 65_535,
             offload: Offload { tcp_segments: true, udp_segments: true, checksum: true },
             any_address: false,
+            proxy: Vec::new(),
             addresses: vec![Prefix::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8).expect("eight bits fit"), Prefix::host(IpAddr::V6(Ipv6Addr::LOCALHOST))],
             state,
         };
@@ -331,6 +379,7 @@ impl Builder {
                 udp: udp::Sockets::new(keys.tables),
                 echoes: Echoes::new(keys.tables),
                 raw: raw::Sockets::new(keys.tables),
+                link_timers: link::Timers::new(),
                 clock: self.clock,
                 keys,
             }),
@@ -381,6 +430,8 @@ pub(crate) struct Inner {
     pub echoes: Echoes,
     /// The raw sockets.
     pub raw: raw::Sockets,
+    /// What the link layers of the Ethernet interfaces have to do later.
+    pub link_timers: link::Timers,
     /// The connections that their applications have let go of and that have not ended yet,
     /// in the order they were let go of: where each lives.
     pub let_go: Mutex<BTreeMap<u64, (u32, ConnId)>>,
@@ -459,6 +510,11 @@ impl Inner {
     pub fn note_reassembly(&self, deadline: Option<Instant>) {
         self.reassembly_next.store(deadline.map_or(u64::MAX, |deadline| deadline.as_nanos()), Ordering::Release);
     }
+
+    /// Wakes whoever sleeps until the next timer of the stack: a timer has moved forward.
+    pub fn ring_alarm(&self) {
+        self.alarm.ring();
+    }
 }
 
 /// A TCP/IP stack. A handle: clones are the same stack, and every method takes `&self`.
@@ -486,22 +542,34 @@ impl Stack {
         if builder.ports == 0 || builder.mtu < 68 || builder.mtu > 65_535 {
             return Err(Error::InvalidInput);
         }
+        let keys = &self.inner.keys;
         let id = self.inner.update(|config| {
             let id = config.interfaces.len() as u32;
             let ports = (0..builder.ports).map(|_| PortState::default()).collect();
-            let state = Arc::new(IfaceState { ports, counters: Counters::default() });
+            let link = matches!(builder.kind, Kind::Ethernet(_)).then(|| Link::new(keys.tables));
+            let state = Arc::new(IfaceState { ports, counters: Counters::default(), link });
             config.interfaces.push(Some(Arc::new(Iface {
                 id,
                 kind: builder.kind,
                 mtu: builder.mtu,
                 offload: builder.offload,
                 any_address: builder.any_address,
+                proxy: builder.proxy.clone(),
                 addresses: Vec::new(),
                 state,
             })));
             Ok(id)
         })?;
-        Ok(Interface { stack: self.clone(), id })
+        let interface = Interface { stack: self.clone(), id };
+        if let Kind::Ethernet(address) = builder.kind {
+            // An address on the link itself, which neighbor discovery speaks from (RFC 4291,
+            // section 2.5.6), with an identifier that does not give the hardware address
+            // away (RFC 7217).
+            let on_link = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0);
+            let addr = link::address::with_id(on_link, link::address::stable_id(&keys.interface, on_link, address, 0));
+            interface.add_address(Prefix::new(IpAddr::V6(addr), 64).expect("sixty-four bits fit"))?;
+        }
+        Ok(interface)
     }
 
     /// Adds a route for a prefix, in place of the one that was added for it before.
@@ -566,7 +634,7 @@ impl Stack {
     /// The earliest moment at which the stack has something to do on its own, if there is one.
     /// The caller calls [`Stack::advance`] then.
     pub fn next_timer(&self) -> Option<Instant> {
-        self.inner.shards.iter().filter_map(ShardCell::next_timer).chain(self.inner.reassembly_deadline()).min()
+        self.inner.shards.iter().filter_map(ShardCell::next_timer).chain(self.inner.reassembly_deadline()).chain(self.inner.link_timers.next()).min()
     }
 
     /// Listens for connections to `local`.
@@ -605,6 +673,7 @@ impl Stack {
         let mut context = Context::new(&self.inner, now);
         demux::expire(&mut context);
         ip::expire_fragments(&mut context);
+        link::expire(&mut context);
         context.finish();
     }
 
@@ -710,7 +779,16 @@ impl Interface {
             ports: 1,
             offload: Offload::default(),
             any_address: false,
+            proxy: Vec::new(),
         }
+    }
+
+    /// The set-up of an interface over a device of Ethernet frames, such as a TAP device or
+    /// the network card of a virtual machine, with the hardware address `address`. The
+    /// interface finds the hardware addresses of the hosts on its link by ARP and neighbor
+    /// discovery, and has an IPv6 address on the link from the start.
+    pub fn ethernet(address: ethernet::Address) -> InterfaceBuilder {
+        InterfaceBuilder { kind: Kind::Ethernet(address), ..Interface::ip() }
     }
 
     /// The number of the interface in its stack.
@@ -740,6 +818,11 @@ impl Interface {
     /// The addresses of the interface that are in use.
     pub fn addresses(&self) -> Vec<Prefix> {
         self.iface().map(|iface| iface.addresses.clone()).unwrap_or_default()
+    }
+
+    /// The hardware address of an Ethernet interface.
+    pub fn link_address(&self) -> Option<ethernet::Address> {
+        self.iface().ok()?.link_address()
     }
 
     /// The largest IP packet the interface carries.
