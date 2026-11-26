@@ -197,9 +197,9 @@ pub(crate) struct IcmpCounters {
 /// What UDP has counted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UdpCounts {
-    /// Datagrams that reached the queue of a socket.
+    /// Datagrams that reached the queue of a socket; a segment of several counts once.
     pub received: u64,
-    /// Datagrams that sockets sent.
+    /// Datagrams that sockets sent; a segment of several that the device cuts counts once.
     pub sent: u64,
 }
 

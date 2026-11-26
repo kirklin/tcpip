@@ -39,6 +39,8 @@ pub(crate) const LOOPBACK: u32 = 0;
 pub struct Offload {
     /// The device takes and hands over TCP segments of up to 64 KiB.
     pub tcp_segments: bool,
+    /// The device takes and hands over UDP segments that stand for several datagrams.
+    pub udp_segments: bool,
     /// The device completes transport checksums that are handed to it partially done.
     pub checksum: bool,
 }
@@ -141,7 +143,7 @@ impl Config {
             id: LOOPBACK,
             kind: Kind::Loopback,
             mtu: 65_535,
-            offload: Offload { tcp_segments: true, checksum: true },
+            offload: Offload { tcp_segments: true, udp_segments: true, checksum: true },
             any_address: false,
             addresses: vec![Prefix::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8).expect("eight bits fit"), Prefix::host(IpAddr::V6(Ipv6Addr::LOCALHOST))],
             state,

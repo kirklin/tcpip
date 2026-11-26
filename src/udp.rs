@@ -11,7 +11,7 @@ use bytes::Bytes;
 use hashbrown::HashMap;
 use smallvec::SmallVec;
 use xtun_wire::checksum::Sum;
-use xtun_wire::Checksum;
+use xtun_wire::{Checksum, Gso, GsoKind};
 
 use crate::buffer::{Pool, Pressure};
 use crate::error::{Error, Result};
@@ -79,24 +79,39 @@ pub struct Datagram {
     /// How many hops it had left when it arrived. A datagram to send that names no number
     /// gets that of its socket.
     pub hop_limit: Option<u8>,
+    /// Set when the payload is that of several datagrams in a row, each of this many bytes
+    /// and the last one possibly shorter: what a device hands over that joins datagrams, and
+    /// what an application hands in to have them sent as one segment.
+    pub segment_size: Option<u16>,
 }
 
 impl Datagram {
     /// A datagram with `payload` for `dst`, from wherever its socket sends.
     pub fn to(dst: SocketAddr, payload: Bytes) -> Datagram {
         let unspecified: IpAddr = if dst.is_ipv4() { std::net::Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
-        Datagram { src: SocketAddr::new(unspecified, 0), dst, payload, interface: None, tos: None, hop_limit: None }
+        Datagram { src: SocketAddr::new(unspecified, 0), dst, payload, interface: None, tos: None, hop_limit: None, segment_size: None }
     }
 
     /// A datagram with `payload` from `src` to `dst`.
     pub fn new(src: SocketAddr, dst: SocketAddr, payload: Bytes) -> Datagram {
-        Datagram { src, dst, payload, interface: None, tos: None, hop_limit: None }
+        Datagram { src, dst, payload, interface: None, tos: None, hop_limit: None, segment_size: None }
     }
 
     /// The answer to this datagram: `payload` from where this one went to where it came from,
     /// back through the interface it arrived on.
     pub fn reply(&self, payload: Bytes) -> Datagram {
-        Datagram { src: self.dst, dst: self.src, payload, interface: self.interface, tos: None, hop_limit: None }
+        Datagram { src: self.dst, dst: self.src, payload, interface: self.interface, tos: None, hop_limit: None, segment_size: None }
+    }
+
+    /// The payloads of the datagrams this one stands for: its own, or the pieces of
+    /// `segment_size` bytes that it is made of.
+    pub fn segments(&self) -> impl Iterator<Item = Bytes> + '_ {
+        let size = match self.segment_size {
+            Some(size) if size > 0 => usize::from(size),
+            _ => self.payload.len().max(1),
+        };
+        let count = self.payload.len().div_ceil(size).max(1);
+        (0..count).map(move |index| self.payload.slice(index * size..((index + 1) * size).min(self.payload.len())))
     }
 }
 
@@ -284,7 +299,10 @@ pub(crate) fn input(context: &mut Context<'_>, packet: &Packet<'_>) {
         Ok(header) => header,
         Err(_) => return context.dropped(DropReason::TransportHeader),
     };
-    let len = header.len;
+    // A segment of several datagrams is as long as its packet: the device that joined them
+    // may have left the length of the first one in the header.
+    let segment_size = packet.gso.filter(|gso| gso.kind == GsoKind::Udp).map(|gso| gso.segment_size);
+    let len = if segment_size.is_some() { transport.len() } else { header.len };
     let data = &transport[udp::HEADER_LEN..len];
     let src = SocketAddr::new(packet.src, header.src_port);
     let dst = SocketAddr::new(packet.dst, header.dst_port);
@@ -322,7 +340,7 @@ pub(crate) fn input(context: &mut Context<'_>, packet: &Packet<'_>) {
     if verify && !checksum_ok(packet, &transport[..udp::HEADER_LEN], len, sum.expect("a datagram to verify was summed")) {
         return context.dropped(DropReason::TransportChecksum);
     }
-    let datagram = Datagram { src, dst, payload, interface: Some(packet.iface.id), tos: Some(packet.tos), hop_limit: Some(packet.hop_limit) };
+    let datagram = Datagram { src, dst, payload, interface: Some(packet.iface.id), tos: Some(packet.tos), hop_limit: Some(packet.hop_limit), segment_size };
     // Datagrams from one address and port always reach the same receive end.
     let end = (socket.key.hash_one(src) % socket.ends.len() as u64) as usize;
     if socket.ends[end].push(&inner.memory, datagram, charge, &mut context.wakers) {
@@ -395,26 +413,55 @@ pub(crate) fn send(context: &mut Context<'_>, socket: &Shared, datagram: &Datagr
     let iface = &path.interface;
     let inner = context.inner;
     let known = inner.path_mtus.get(dst.ip(), context.now).unwrap_or(0);
-    let len = datagram.payload.len();
-    if udp::HEADER_LEN + len > 0xffff {
-        return Err(Error::MessageTooLong);
+    let limit = if known == 0 || iface.is_loopback() { path.mtu() } else { known.min(path.mtu()) };
+    let headers = if dst.is_ipv4() { crate::wire::ipv4::HEADER_LEN } else { crate::wire::ipv6::HEADER_LEN } + udp::HEADER_LEN;
+    let egress = |payload: SmallVec<[Bytes; 2]>, len: usize, gso: Option<Gso>| -> Result<Egress> {
+        if udp::HEADER_LEN + len > 0xffff {
+            return Err(Error::MessageTooLong);
+        }
+        let mut egress = Egress::new(dst.ip(), protocol::UDP);
+        egress.tos = datagram.tos.unwrap_or(socket.options.tos);
+        egress.hop_limit = datagram.hop_limit.or(socket.options.hop_limit);
+        egress.dont_fragment = socket.options.dont_fragment;
+        egress.may_fragment = !socket.options.dont_fragment;
+        egress.mtu = known;
+        egress.flow_label = (inner.keys.flow_label.hash_one((path.src, src_port, dst)) & 0xf_ffff) as u32;
+        let mut header = [0u8; udp::HEADER_LEN];
+        // The sum of the pseudo header where the checksum goes: whoever finishes it adds the
+        // datagram itself.
+        let pseudo = ip::pseudo(path.src, dst.ip(), protocol::UDP, udp::HEADER_LEN + len).fold();
+        udp::Header { src_port, dst_port: dst.port(), len: udp::HEADER_LEN + len, checksum: pseudo }.emit(&mut header);
+        egress.header = SmallVec::from_slice(&header);
+        egress.body = payload;
+        egress.checksum = Checksum::Partial { start: 0, offset: 6 };
+        egress.gso = gso;
+        egress.owner = (!iface.is_loopback()).then(|| Owner::Socket(socket.budget.clone()));
+        inner.stats.udp.sent.fetch_add(1, Ordering::Relaxed);
+        Ok(egress)
+    };
+    let payload = &datagram.payload;
+    match datagram.segment_size.map(usize::from) {
+        Some(0) => Err(Error::InvalidInput),
+        Some(size) if payload.len() > size => {
+            if headers + size > limit {
+                return Err(Error::MessageTooLong);
+            }
+            if iface.offload.udp_segments {
+                // One segment that the device cuts into the datagrams.
+                let gso = Gso { kind: GsoKind::Udp, segment_size: size as u16, header_len: 0 };
+                let egress = egress(SmallVec::from_iter([payload.clone()]), payload.len(), Some(gso))?;
+                return ip::send(context, &path, egress);
+            }
+            for piece in datagram.segments() {
+                let len = piece.len();
+                let egress = egress(SmallVec::from_iter([piece]), len, None)?;
+                ip::send(context, &path, egress)?;
+            }
+            Ok(())
+        }
+        _ => {
+            let egress = egress(SmallVec::from_iter([payload.clone()]), payload.len(), None)?;
+            ip::send(context, &path, egress)
+        }
     }
-    let mut egress = Egress::new(dst.ip(), protocol::UDP);
-    egress.tos = datagram.tos.unwrap_or(socket.options.tos);
-    egress.hop_limit = datagram.hop_limit.or(socket.options.hop_limit);
-    egress.dont_fragment = socket.options.dont_fragment;
-    egress.may_fragment = !socket.options.dont_fragment;
-    egress.mtu = known;
-    egress.flow_label = (inner.keys.flow_label.hash_one((path.src, src_port, dst)) & 0xf_ffff) as u32;
-    let mut header = [0u8; udp::HEADER_LEN];
-    // The sum of the pseudo header where the checksum goes: whoever finishes it adds the
-    // datagram itself.
-    let pseudo = ip::pseudo(path.src, dst.ip(), protocol::UDP, udp::HEADER_LEN + len).fold();
-    udp::Header { src_port, dst_port: dst.port(), len: udp::HEADER_LEN + len, checksum: pseudo }.emit(&mut header);
-    egress.header = SmallVec::from_slice(&header);
-    egress.body = SmallVec::from_iter([datagram.payload.clone()]);
-    egress.checksum = Checksum::Partial { start: 0, offset: 6 };
-    egress.owner = (!iface.is_loopback()).then(|| Owner::Socket(socket.budget.clone()));
-    inner.stats.udp.sent.fetch_add(1, Ordering::Relaxed);
-    ip::send(context, &path, egress)
 }

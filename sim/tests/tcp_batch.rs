@@ -191,7 +191,7 @@ fn frames_that_are_handed_over_are_joined_as_they_are() {
 /// A connection through a device that cuts segments itself if `segments` says so, with Reno
 /// and without pacing, and a send buffer that takes whatever these tests write.
 fn sender(segments: bool, options: TcpOptions) -> (Script, Peer, TcpStream) {
-    let offload = Offload { tcp_segments: segments, checksum: true };
+    let offload = Offload { tcp_segments: segments, udp_segments: segments, checksum: true };
     let mut script = Script::with(Interface::ip().offload(offload));
     let connection = TcpOptions { congestion: Algorithm::Reno, pacing: false, send_buffer: (1 << 20, 4 << 20), ..options };
     let listener = script.stack.tcp_listen(Local::Port(80), ListenOptions { connection, ..ListenOptions::default() }).unwrap();

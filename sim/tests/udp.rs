@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tcpip::wire::{icmpv4, icmpv6, ipv4, ipv6, protocol, udp as wire};
-use tcpip::{Datagram, DropReason, Error, Interface, Local, Received, UdpOptions, UdpSocket};
+use tcpip::{Datagram, DropReason, Error, Interface, Local, Offload, Received, UdpOptions, UdpSocket};
 use tcpip_sim::Script;
 use tcpip_sim::packet::{self, Ip, Sent, Transport, fragments, udp};
-use xtun_wire::Checksum;
+use xtun_wire::{Checksum, Gso, GsoKind};
 
 fn addr(text: &str) -> SocketAddr {
     text.parse().unwrap()
@@ -48,7 +48,7 @@ fn a_datagram_reaches_the_socket_on_its_port_and_the_answer_goes_back() {
         script.expect_nothing();
         let datagram = socket.try_recv().unwrap();
         assert_eq!((datagram.src, datagram.dst, &datagram.payload[..]), (peer, local, &b"a question"[..]));
-        assert_eq!((datagram.interface, datagram.tos, datagram.hop_limit), (Some(script.interface.id()), Some(0x2a), Some(61)));
+        assert_eq!((datagram.interface, datagram.tos, datagram.hop_limit, datagram.segment_size), (Some(script.interface.id()), Some(0x2a), Some(61), None));
         assert_eq!(socket.try_recv(), Err(Error::WouldBlock));
         // The answer comes from the address that was asked.
         assert_eq!(socket.try_send(&[datagram.reply(Bytes::from_static(b"an answer"))]), Ok(1));
@@ -576,6 +576,71 @@ fn a_router_that_says_a_datagram_is_too_big_makes_the_next_ones_go_in_smaller_pa
 }
 
 #[test]
+fn several_datagrams_in_one_go_to_a_device_that_cuts_them_as_one_segment() {
+    let data = payload(5000);
+    let peer = addr("10.0.0.2:4000");
+    let several = Datagram { segment_size: Some(1200), ..Datagram::to(peer, Bytes::from(data.clone())) };
+    // A device that cuts segments gets one, with the checksum left to it.
+    let offload = Offload { tcp_segments: true, udp_segments: true, checksum: true };
+    let mut script = Script::with(Interface::ip().offload(offload));
+    let socket = script.stack.udp_bind(Local::Port(53), UdpOptions::default()).unwrap();
+    assert_eq!(socket.try_send(std::slice::from_ref(&several)), Ok(1));
+    script.collect();
+    let (_, segment) = script.next_sent().unwrap();
+    assert_eq!((segment.gso, segment.partial, segment.pieces), (Some(Gso { kind: GsoKind::Udp, segment_size: 1200, header_len: 28 }), true, 1));
+    assert_eq!(segment.parse().transport, Transport::Udp(53, 4000, data.clone()));
+    script.expect_nothing();
+    // One that fits a single datagram is no segment.
+    assert_eq!(socket.try_send(&[Datagram { segment_size: Some(1200), ..Datagram::to(peer, Bytes::from(payload(1200))) }]), Ok(1));
+    script.collect();
+    assert_eq!(script.next_sent().unwrap().1.gso, None);
+    // Datagrams that the link does not take whole cannot be a segment.
+    assert_eq!(socket.try_send(&[Datagram { segment_size: Some(1473), ..several.clone() }]), Err(Error::MessageTooLong));
+    assert_eq!(socket.try_send(&[Datagram { segment_size: Some(0), ..several.clone() }]), Err(Error::InvalidInput));
+    // Any other device gets the datagrams one by one.
+    let mut script = Script::new();
+    let socket = script.stack.udp_bind(Local::Port(53), UdpOptions::default()).unwrap();
+    assert_eq!(socket.try_send(std::slice::from_ref(&several)), Ok(1));
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        let (src, dst, piece) = sent(&mut script);
+        assert_eq!((src, dst), (addr("10.0.0.1:53"), peer));
+        seen.push(piece);
+    }
+    script.expect_nothing();
+    assert_eq!(seen.iter().map(Vec::len).collect::<Vec<_>>(), [1200, 1200, 1200, 1200, 200]);
+    assert_eq!(seen.concat(), data);
+}
+
+#[test]
+fn a_segment_of_several_datagrams_from_a_device_reaches_the_socket_as_one() {
+    let mut script = Script::new();
+    let socket = script.stack.udp_bind(Local::Port(53), UdpOptions::default()).unwrap();
+    let data = payload(30_000);
+    // What a device hands over that has joined datagrams: one packet, its checksum left
+    // undone, and the size of the datagrams it is made of.
+    let frame = Bytes::from(udp(addr("10.0.0.2:4000"), addr("10.0.0.1:53"), &data));
+    let (start, end) = (frame.as_ptr() as usize, frame.as_ptr() as usize + frame.len());
+    let gso = Gso { kind: GsoKind::Udp, segment_size: 1400, header_len: 28 };
+    let received = Received { checksum: Checksum::Partial { start: 20, offset: 6 }, gso: Some(gso), ..Received::owned(frame) };
+    script.inject_all([received]);
+    assert_eq!(script.stack.memory_used(), 30_028, "the memory of the frame is counted while the datagram waits");
+    let datagram = socket.try_recv().unwrap();
+    assert_eq!(datagram.segment_size, Some(1400));
+    assert!(datagram.payload[..] == data[..]);
+    let at = datagram.payload.as_ptr() as usize;
+    assert!(start <= at && at + datagram.payload.len() <= end, "the payload lies in the memory that was handed over");
+    let pieces: Vec<Bytes> = datagram.segments().collect();
+    assert_eq!((pieces.len(), pieces[0].len(), pieces[21].len()), (22, 1400, 600));
+    assert!(pieces.concat() == data);
+    assert_eq!(script.stack.memory_used(), 0);
+    // A datagram without segments is one segment.
+    let plain = Datagram::to(addr("10.0.0.2:4000"), Bytes::from_static(b"plain"));
+    assert_eq!(plain.segments().collect::<Vec<_>>(), [Bytes::from_static(b"plain")]);
+    assert_eq!(Datagram::to(addr("10.0.0.2:4000"), Bytes::new()).segments().count(), 1);
+}
+
+#[test]
 fn sending_waits_while_the_send_buffer_is_full() {
     let mut script = Script::new();
     let socket = script.stack.udp_bind(Local::Port(53), UdpOptions { send_buffer: 3000, ..UdpOptions::default() }).unwrap();
@@ -615,6 +680,11 @@ fn sockets_of_one_stack_talk_to_each_other() {
         assert_eq!((datagram.src, datagram.dst, &datagram.payload[..]), (a, b, &data[..]));
         assert_eq!(right.try_send(&[datagram.reply(Bytes::from_static(b"got it"))]), Ok(1));
         assert_eq!(&left.try_recv().unwrap().payload[..], b"got it");
+        // Several datagrams in one stay one on the way.
+        let several = Datagram { segment_size: Some(1000), ..Datagram::to(b, Bytes::from(payload(4500))) };
+        assert_eq!(left.try_send(&[several]), Ok(1));
+        let datagram = right.try_recv().unwrap();
+        assert_eq!((datagram.segment_size, datagram.segments().count()), (Some(1000), 5));
         // Nobody is bound there: the sender with a peer is told at once.
         left.connect(addr(if a.is_ipv4() { "127.0.0.1:9" } else { "[::1]:9" }));
         if a.ip().is_loopback() {

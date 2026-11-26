@@ -287,7 +287,7 @@ fn devices_that_cut_segments_carry_the_same_data() {
     // The stacks hand their devices segments of up to 64 KiB, which the devices cut into
     // packets; the packets of a batch are joined again where they arrive. The link loses
     // and reorders packets, not segments.
-    let offload = Offload { tcp_segments: true, checksum: true };
+    let offload = Offload { tcp_segments: true, udp_segments: true, checksum: true };
     for (name, options) in algorithms() {
         let clean = Link::with_delay(ms(5));
         let through = |_: u8| Interface::ip().offload(offload);
