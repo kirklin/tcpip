@@ -432,6 +432,7 @@ fn classify(config: &Config, iface: &Iface, dst: IpAddr) -> Option<Local> {
         IpAddr::V4(v4) if config.is_broadcast(v4) => return Some(Local::Broadcast),
         IpAddr::V4(v4) if v4 == wire::igmp::ALL_HOSTS => return Some(Local::Multicast),
         IpAddr::V6(v6) if v6 == wire::mld::ALL_NODES || iface.solicited(v6) => return Some(Local::Multicast),
+        group if group.is_multicast() && iface.groups.contains(&group) => return Some(Local::Multicast),
         _ => {}
     }
     if iface.any_address && !dst.is_multicast() { Some(Local::Any) } else { None }
@@ -447,6 +448,7 @@ fn deliver<'f>(context: &mut Context<'_>, packet: &Packet<'f>, batch: &mut Batch
         (protocol::UDP, _) => udp::input(context, packet),
         (protocol::ICMP, IpAddr::V4(_)) => icmp::input_v4(context, packet),
         (protocol::ICMPV6, IpAddr::V6(_)) => icmp::input_v6(context, packet),
+        (protocol::IGMP, IpAddr::V4(_)) => link::group::igmp_input(context, packet),
         (protocol::NO_NEXT, IpAddr::V6(_)) => {}
         _ if taken => {}
         _ => {
@@ -594,6 +596,9 @@ pub(crate) struct Egress {
     /// The hardware address the frame goes to on an Ethernet interface, where the sender
     /// knows it: nobody is asked for it.
     pub link_dst: Option<ethernet::Address>,
+    /// Whether an IPv4 packet carries the option that has routers on its way look into it
+    /// (RFC 2113). Such a packet is small and never cut into fragments.
+    pub router_alert: bool,
 }
 
 impl Egress {
@@ -617,6 +622,7 @@ impl Egress {
             counted: false,
             owner: None,
             link_dst: None,
+            router_alert: false,
         }
     }
 
@@ -635,7 +641,13 @@ fn emit_header(inner: &Inner, path: &Path, egress: &Egress, payload_len: usize, 
             header.dont_fragment = egress.dont_fragment;
             // A packet that is never fragmented needs no identification (RFC 6864).
             header.id = if egress.dont_fragment { 0 } else { inner.fragment_id(path.src, egress.dst) as u16 };
-            header.emit(&[], out);
+            if egress.router_alert {
+                header.header_len += ipv4::ROUTER_ALERT.len();
+                header.total_len += ipv4::ROUTER_ALERT.len();
+                header.emit(&ipv4::ROUTER_ALERT, out);
+            } else {
+                header.emit(&[], out);
+            }
         }
         (IpAddr::V6(src), IpAddr::V6(dst)) => {
             let mut header = ipv6::Header::new(src, dst, egress.protocol, payload_len);
@@ -667,7 +679,8 @@ fn complete_checksum(head: &mut [u8], body: &[Bytes], start: usize, offset: usiz
 pub(crate) fn send(context: &mut Context<'_>, path: &Path, mut egress: Egress) -> Result<()> {
     context.inner.stats.ip.sent.fetch_add(1, Ordering::Relaxed);
     let iface = &path.interface;
-    let ip_len = header_len(egress.dst);
+    // An IPv4 header that has routers look into the packet carries an option for that.
+    let ip_len = header_len(egress.dst) + if egress.router_alert && egress.dst.is_ipv4() { ipv4::ROUTER_ALERT.len() } else { 0 };
     let (transport_len, body_len) = (egress.header.len(), egress.body_len());
     let total = ip_len + transport_len + body_len;
     if total > 65_535 {

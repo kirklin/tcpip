@@ -460,9 +460,15 @@ fn an_ipv6_address_is_asked_for_before_it_is_used() {
     // One question for each of the two addresses, the given one and the one on the link:
     // from no address, to the group of the address.
     let mut asked = Vec::new();
+    let mut reports = 0;
     while let Some((at, sent)) = script.next_sent() {
         let (header, payload) = sent.ethernet();
         if header.ethertype != ethertype::IPV6 {
+            continue;
+        }
+        // The routers are told that the interface listens to the groups of its addresses.
+        if matches!(packet::parse(payload).transport, Transport::Icmpv6(tcpip::wire::icmpv6::Message::Other { kind: 143, .. }, _)) {
+            reports += 1;
             continue;
         }
         let (src, dst, message) = ndp_of(&(header, payload.to_vec()));
@@ -472,7 +478,7 @@ fn an_ipv6_address_is_asked_for_before_it_is_used() {
         assert!(at.as_millis() <= 1000);
         asked.push(target);
     }
-    assert_eq!(asked.len(), 2, "two questions");
+    assert_eq!((asked.len(), reports), (2, 4), "two questions, and each of the two groups reported twice");
     assert!(asked.contains(&own) && asked.iter().any(|target| target.segments()[0] == 0xfe80));
     // A second after its question each address is the interface's.
     assert_eq!(script.interface.address_status(own.into()), Some(AddressStatus::Assigned));

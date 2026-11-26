@@ -482,6 +482,9 @@ pub(crate) fn input_v6(context: &mut Context<'_>, packet: &Packet<'_>) {
     if (icmpv6::kind::ROUTER_SOLICIT..=icmpv6::kind::REDIRECT).contains(&payload[0]) {
         return neighbor_discovery(context, packet);
     }
+    if matches!(payload[0], icmpv6::kind::MLD_QUERY | icmpv6::kind::MLD_REPORT | icmpv6::kind::MLD_DONE | icmpv6::kind::MLD2_REPORT) {
+        return crate::link::group::mld_input(context, packet);
+    }
     let echoes = &context.inner.echoes;
     match message {
         icmpv6::Message::EchoRequest { id, seq } if packet.local != Local::Any => echo_reply(context, packet, id, seq),

@@ -17,6 +17,7 @@ use crate::ip::reassembly::Reassembly;
 use crate::ip::route::{Hop, Routes};
 use crate::ip::{self, Context};
 use crate::link::address::{AddressStatus, Pending};
+use crate::link::group::Groups;
 use crate::link::{self, Link};
 use crate::port::{Port, PortState};
 use crate::random::{Key, Keys, Numbers};
@@ -134,6 +135,8 @@ pub(crate) struct Iface {
     pub addresses: Vec<Prefix>,
     /// The addresses it is taking into use, and those it gave up as duplicates.
     pub pending: Vec<Pending>,
+    /// The groups the application has the interface listen to.
+    pub groups: Vec<IpAddr>,
     pub state: Arc<IfaceState>,
 }
 
@@ -181,6 +184,14 @@ pub(crate) struct IfaceState {
     pub counters: Counters,
     /// What an Ethernet interface knows of its link.
     pub link: Option<Link>,
+    /// The groups the interface listens to, and what it has told the routers about them.
+    pub groups: Mutex<Groups>,
+}
+
+impl std::fmt::Debug for Groups {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Groups").finish_non_exhaustive()
+    }
 }
 
 /// One state of the configuration. It is never changed: a change makes the next one.
@@ -203,7 +214,7 @@ pub(crate) struct Config {
 
 impl Config {
     fn new(keys: &Keys) -> Config {
-        let state = Arc::new(IfaceState { ports: Box::new([]), counters: Counters::default(), link: None });
+        let state = Arc::new(IfaceState { ports: Box::new([]), counters: Counters::default(), link: None, groups: Mutex::default() });
         let loopback = Iface {
             id: LOOPBACK,
             kind: Kind::Loopback,
@@ -214,6 +225,7 @@ impl Config {
             detect_conflicts: false,
             addresses: vec![Prefix::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8).expect("eight bits fit"), Prefix::host(IpAddr::V6(Ipv6Addr::LOCALHOST))],
             pending: Vec::new(),
+            groups: Vec::new(),
             state,
         };
         let mut config =
@@ -589,7 +601,7 @@ impl Stack {
             let id = config.interfaces.len() as u32;
             let ports = (0..builder.ports).map(|_| PortState::default()).collect();
             let link = matches!(builder.kind, Kind::Ethernet(_)).then(|| Link::new(keys.tables));
-            let state = Arc::new(IfaceState { ports, counters: Counters::default(), link });
+            let state = Arc::new(IfaceState { ports, counters: Counters::default(), link, groups: Mutex::default() });
             config.interfaces.push(Some(Arc::new(Iface {
                 id,
                 kind: builder.kind,
@@ -600,6 +612,7 @@ impl Stack {
                 detect_conflicts: builder.conflict_detection,
                 addresses: Vec::new(),
                 pending: Vec::new(),
+                groups: Vec::new(),
                 state,
             })));
             Ok(id)
@@ -793,7 +806,15 @@ pub(crate) fn add_address(inner: &Inner, id: u32, address: Prefix) -> Result<()>
     })?;
     let iface = inner.config().interface(id).cloned().ok_or(Error::Closed)?;
     if let Some(link) = iface.state.link.as_ref() {
-        link::address::begin(inner, &iface, link, addr, probe, inner.time());
+        let now = inner.time();
+        // The routers on the link are told that the interface listens to the group that
+        // solicitations for the address go to, before it asks for the address itself.
+        if let IpAddr::V6(v6) = addr {
+            let mut context = Context::new(inner, now);
+            link::group::join(&mut context, &iface, IpAddr::V6(ndp::solicited_node(v6)));
+            context.finish();
+        }
+        link::address::begin(inner, &iface, link, addr, probe, now);
     }
     Ok(())
 }
@@ -809,6 +830,11 @@ pub(crate) fn remove_address(inner: &Inner, id: u32, addr: IpAddr) -> Result<()>
     let iface = inner.config().interface(id).cloned().ok_or(Error::Closed)?;
     if let Some(link) = iface.state.link.as_ref() {
         link.probing.forget(addr);
+        if let IpAddr::V6(v6) = addr {
+            let mut context = Context::new(inner, inner.time());
+            link::group::leave(&mut context, &iface, IpAddr::V6(ndp::solicited_node(v6)));
+            context.finish();
+        }
     }
     Ok(())
 }
@@ -881,6 +907,47 @@ impl Interface {
     /// Takes an address from the interface.
     pub fn remove_address(&self, addr: IpAddr) -> Result<()> {
         remove_address(&self.stack.inner, self.id, addr)
+    }
+
+    /// Has the interface listen to a multicast group: what is sent to the group arrives at
+    /// the sockets of the stack, and the routers on the link are told that someone here
+    /// listens.
+    pub fn join_group(&self, group: IpAddr) -> Result<()> {
+        if !group.is_multicast() {
+            return Err(Error::InvalidInput);
+        }
+        self.change(|iface| {
+            if iface.groups.contains(&group) {
+                return Err(Error::AddressInUse);
+            }
+            iface.groups.push(group);
+            Ok(())
+        })?;
+        let inner = &self.stack.inner;
+        let mut context = Context::new(inner, inner.time());
+        link::group::join(&mut context, &self.iface()?, group);
+        context.finish();
+        Ok(())
+    }
+
+    /// Has the interface stop listening to a multicast group, and tells the routers on the
+    /// link.
+    pub fn leave_group(&self, group: IpAddr) -> Result<()> {
+        self.change(|iface| {
+            let before = iface.groups.len();
+            iface.groups.retain(|joined| *joined != group);
+            if iface.groups.len() == before { Err(Error::AddressNotAvailable) } else { Ok(()) }
+        })?;
+        let inner = &self.stack.inner;
+        let mut context = Context::new(inner, inner.time());
+        link::group::leave(&mut context, &self.iface()?, group);
+        context.finish();
+        Ok(())
+    }
+
+    /// The multicast groups the application has the interface listen to.
+    pub fn groups(&self) -> Vec<IpAddr> {
+        self.iface().map(|iface| iface.groups.clone()).unwrap_or_default()
     }
 
     /// The addresses of the interface that are in use.

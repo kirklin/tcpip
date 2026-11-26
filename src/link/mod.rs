@@ -2,6 +2,7 @@
 //! addresses the interface is taking into use, and the timers of all of that.
 
 pub(crate) mod address;
+pub(crate) mod group;
 pub(crate) mod neighbor;
 
 use std::collections::BTreeMap;
@@ -45,6 +46,10 @@ pub(crate) enum Event {
     Neighbor { iface: u32, addr: IpAddr },
     /// An address that is being taken into use is probed or announced once more.
     Address { iface: u32, addr: IpAddr },
+    /// A report about a group is due.
+    Group { iface: u32, group: IpAddr },
+    /// The answer to a query about all groups of one family is due.
+    Groups { iface: u32, v6: bool },
 }
 
 /// The events of the link layer of a stack, by when they are due.
@@ -113,6 +118,16 @@ pub(crate) fn expire(context: &mut Context<'_>) {
             Event::Address { iface, addr } => {
                 if let Some(iface) = config.interface(iface) {
                     address::expire(context, iface, addr);
+                }
+            }
+            Event::Group { iface, group } => {
+                if let Some(iface) = config.interface(iface) {
+                    group::expire(context, iface, group);
+                }
+            }
+            Event::Groups { iface, v6 } => {
+                if let Some(iface) = config.interface(iface) {
+                    group::expire_all(context, iface, v6);
                 }
             }
         }
