@@ -19,6 +19,8 @@ use crate::ip::{self, Context};
 use crate::port::{Port, PortState};
 use crate::random::{Key, Keys, Numbers};
 use crate::socket::tcp::{Connect, TcpListener};
+use crate::socket::udp::UdpSocket;
+use crate::udp::{self, UdpOptions};
 use crate::stats::{Counters, Stats, Traffic};
 use crate::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{Mutex, RwLock};
@@ -300,6 +302,7 @@ impl Builder {
         let alarm = Arc::new(Alarm::default());
         Stack {
             inner: Arc::new(Inner {
+                numbers: Mutex::new(numbers),
                 pool: Pool::new(),
                 memory: Memory::new(self.memory_limit),
                 stats: Stats::default(),
@@ -321,6 +324,7 @@ impl Builder {
                 path_mtus: pmtu::Paths::new(keys.tables),
                 reassembly: Mutex::new(Reassembly::new(keys.tables)),
                 reassembly_next: AtomicU64::new(u64::MAX),
+                udp: udp::Sockets::new(keys.tables),
                 clock: self.clock,
                 keys,
             }),
@@ -334,6 +338,7 @@ const IDENTIFICATIONS: usize = 1024;
 /// What a stack consists of.
 pub(crate) struct Inner {
     pub keys: Keys,
+    pub numbers: Mutex<Numbers>,
     pub pool: Pool,
     pub memory: Memory,
     pub stats: Stats,
@@ -364,6 +369,8 @@ pub(crate) struct Inner {
     /// When the first of them runs out of time, in nanoseconds; the largest number while
     /// none waits.
     reassembly_next: AtomicU64,
+    /// The UDP sockets.
+    pub udp: udp::Sockets,
     /// The connections that their applications have let go of and that have not ended yet,
     /// in the order they were let go of: where each lives.
     pub let_go: Mutex<BTreeMap<u64, (u32, ConnId)>>,
@@ -589,6 +596,11 @@ impl Stack {
         demux::expire(&mut context);
         ip::expire_fragments(&mut context);
         context.finish();
+    }
+
+    /// Binds a UDP socket to `local`. A port of zero is one for the stack to choose.
+    pub fn udp_bind(&self, local: Local, options: UdpOptions) -> Result<UdpSocket> {
+        UdpSocket::bind(self, local, options)
     }
 
     /// The counters of the stack.

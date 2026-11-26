@@ -12,7 +12,7 @@ use xtun_wire::{Checksum, Gso};
 use crate::ip::{self, Context};
 use crate::stack::{IfaceState, Stack};
 use crate::sync::Mutex;
-use crate::sync::atomic::{AtomicUsize, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::tcp::conn::Flow;
 use crate::tcp::demux::Batch;
 use crate::tcp::shard::ConnId;
@@ -93,6 +93,8 @@ pub(crate) struct Queued {
 pub(crate) enum Owner {
     /// A connection, and where it lives.
     Connection { flow: Arc<Flow>, shard: u32, id: ConnId },
+    /// A socket that sends datagrams.
+    Socket(Arc<Budget>),
 }
 
 impl Owner {
@@ -100,7 +102,71 @@ impl Owner {
     pub fn queued(&self, bytes: u64) {
         match self {
             Owner::Connection { flow, .. } => flow.queued.fetch_add(bytes, Ordering::AcqRel),
+            Owner::Socket(budget) => budget.queued.fetch_add(bytes, Ordering::AcqRel),
         };
+    }
+}
+
+/// What a socket that sends datagrams has waiting in the output queues, against the size of
+/// its send buffer.
+#[derive(Debug)]
+pub(crate) struct Budget {
+    queued: AtomicU64,
+    limit: u64,
+    /// Set while someone waits for room.
+    waiting: AtomicBool,
+    wakers: Mutex<Vec<Waker>>,
+}
+
+impl Budget {
+    /// A budget of `limit` bytes.
+    pub fn new(limit: usize) -> Budget {
+        Budget { queued: AtomicU64::new(0), limit: limit as u64, waiting: AtomicBool::new(false), wakers: Mutex::new(Vec::new()) }
+    }
+
+    /// How many bytes wait.
+    pub fn queued(&self) -> u64 {
+        self.queued.load(Ordering::Acquire)
+    }
+
+    /// Whether another packet may be queued.
+    pub fn has_room(&self) -> bool {
+        self.queued() < self.limit
+    }
+
+    /// Whether another packet may be queued; if not, `waker` is woken once one may.
+    pub fn wait(&self, waker: &Waker) -> bool {
+        if self.has_room() {
+            return true;
+        }
+        let mut wakers = self.wakers.lock().unwrap_or_else(PoisonError::into_inner);
+        if !wakers.iter().any(|waiting| waiting.will_wake(waker)) {
+            wakers.push(waker.clone());
+        }
+        self.waiting.store(true, Ordering::Release);
+        drop(wakers);
+        // The device may have taken the packets in between.
+        self.has_room() && {
+            self.wake();
+            true
+        }
+    }
+
+    /// Counts `bytes` as gone to the device.
+    fn sent(&self, bytes: u64) {
+        let left = self.queued.fetch_sub(bytes, Ordering::AcqRel) - bytes;
+        if left < self.limit && self.waiting.load(Ordering::Acquire) {
+            self.wake();
+        }
+    }
+
+    /// Wakes everyone who waits for room.
+    pub fn wake(&self) {
+        self.waiting.store(false, Ordering::Release);
+        let wakers = std::mem::take(&mut *self.wakers.lock().unwrap_or_else(PoisonError::into_inner));
+        for waker in wakers {
+            waker.wake();
+        }
     }
 }
 
@@ -182,8 +248,8 @@ impl Port {
 
     /// Hands the stack a batch of frames that the device has read, at the moment `now`.
     /// Everything they lead to happens before the call returns: connections take their
-    /// segments and answer, and what is to be sent waits in the output queues of the ports it
-    /// leaves through.
+    /// segments and answer, sockets get their datagrams, and what is to be sent waits in the
+    /// output queues of the ports it leaves through.
     pub fn input<'a>(&self, now: Instant, frames: impl IntoIterator<Item = Received<'a>>) {
         let mut context = Context::new(&self.stack.inner, now);
         let Some(iface) = context.config.interface(self.interface).cloned() else { return };
@@ -230,6 +296,8 @@ impl Port {
                             resumed.push((shard, id));
                         }
                     }
+                    // Whoever waits to send on the socket goes on.
+                    Some(Owner::Socket(budget)) => budget.sent(len as u64),
                     None => {}
                 }
             }

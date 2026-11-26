@@ -25,6 +25,7 @@ use crate::stats::DropReason;
 use crate::tcp::demux::Batch;
 use crate::tcp::shard::ShardGuard;
 use crate::time::Instant;
+use crate::udp;
 use crate::wire::{self, ipv4, ipv6, protocol};
 
 /// How many packets that the stack itself answers with may wait in the output queue of a
@@ -121,6 +122,7 @@ pub(crate) struct Packet<'a> {
     pub dst: IpAddr,
     pub protocol: u8,
     pub tos: u8,
+    pub hop_limit: u8,
     /// The whole packet, from its IP header on.
     pub data: &'a [u8],
     /// Where the transport header starts.
@@ -235,6 +237,7 @@ fn input_v4<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8],
         dst: IpAddr::V4(header.dst),
         protocol: header.protocol,
         tos: header.tos,
+        hop_limit: header.ttl,
         data: &data[..header.total_len],
         offset: header.header_len,
         origin,
@@ -340,6 +343,7 @@ fn input_v6<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8],
         dst: IpAddr::V6(header.dst),
         protocol: header.next_header,
         tos: header.traffic_class,
+        hop_limit: header.hop_limit,
         data,
         offset: ipv6::HEADER_LEN,
         origin,
@@ -410,6 +414,7 @@ fn deliver<'f>(context: &mut Context<'_>, packet: &Packet<'f>, batch: &mut Batch
     context.inner.stats.ip.delivered.fetch_add(1, Ordering::Relaxed);
     match (packet.protocol, packet.dst) {
         (protocol::TCP, _) => batch.push(context, packet),
+        (protocol::UDP, _) => udp::input(context, packet),
         (protocol::ICMP, IpAddr::V4(_)) => icmp::input_v4(context, packet),
         (protocol::ICMPV6, IpAddr::V6(_)) => icmp::input_v6(context, packet),
         (protocol::NO_NEXT, IpAddr::V6(_)) => {}

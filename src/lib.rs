@@ -1,5 +1,5 @@
-//! TCP and ICMP over IPv4 and IPv6 in user space: IP packets on one side, connections on the
-//! other.
+//! TCP, UDP and ICMP over IPv4 and IPv6 in user space: IP packets on one side, connections and
+//! datagrams on the other.
 
 #![forbid(unsafe_code)]
 
@@ -17,6 +17,7 @@ pub mod stats;
 mod sync;
 pub mod tcp;
 pub mod time;
+pub mod udp;
 pub mod wire;
 
 pub use address::Prefix;
@@ -27,7 +28,9 @@ pub use port::{Data, Port, Received, Transmit};
 #[cfg(feature = "tokio")]
 pub use socket::io::{ReadHalf, WriteHalf};
 pub use socket::tcp::{Connect, Incoming, Reject, TcpListener, TcpStream, Unreachable};
+pub use socket::udp::UdpSocket;
 pub use stack::{Builder, Clock, Connection, Interface, InterfaceBuilder, Offload, Route, Stack};
-pub use stats::{DropReason, IcmpCounts, IpCounts, Stats, TcpCounts, Traffic};
+pub use stats::{DropReason, IcmpCounts, IpCounts, Stats, TcpCounts, Traffic, UdpCounts};
 pub use tcp::{Handshake, ListenOptions, Local, TcpOptions};
 pub use time::Instant;
+pub use udp::{Datagram, UdpOptions};

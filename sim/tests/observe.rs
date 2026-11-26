@@ -3,10 +3,11 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use bytes::Bytes;
 use tcpip::tcp::State;
 use tcpip::wire::tcp::Flags;
-use tcpip::{Interface, ListenOptions, Local, Stack, TcpOptions};
-use tcpip_sim::packet::{Ip, echo_request, fragments};
+use tcpip::{Datagram, Interface, ListenOptions, Local, Stack, TcpOptions, UdpOptions};
+use tcpip_sim::packet::{echo_request, fragments, udp};
 use tcpip_sim::{Peer, Script, now};
 
 #[test]
@@ -43,13 +44,17 @@ fn the_connections_of_a_stack_can_be_listed() {
 #[test]
 fn every_layer_counts_what_passes_through_it() {
     let mut script = Script::new();
-    // An echo request in three fragments, answered with a reply that leaves in two.
-    let question = echo_request(Script::peer_v4(), Script::local_v4(), 1, 1, &[1u8; 2500]);
+    let socket = script.stack.udp_bind(Local::Port(53), UdpOptions::default()).unwrap();
+    // A datagram in three fragments, answered with one that leaves in two.
+    let question = udp("10.0.0.2:4000".parse().unwrap(), "10.0.0.1:53".parse().unwrap(), &[1u8; 3000]);
     for fragment in fragments(&question, 1024, 1) {
         script.inject(&fragment);
     }
-    // A packet of a protocol that nothing takes.
-    script.inject(&Ip::new(Script::peer_v4(), Script::local_v4(), 99).build(b"nobody"));
+    let received = socket.try_recv().unwrap();
+    socket.try_send(&[received.reply(Bytes::from(vec![2u8; 2000]))]).unwrap();
+    // A datagram for nobody, and an echo request.
+    script.inject(&udp("10.0.0.2:4000".parse().unwrap(), "10.0.0.1:54".parse().unwrap(), b"nobody"));
+    script.inject(&echo_request(Script::peer_v4(), Script::local_v4(), 1, 1, b"data"));
     script.collect();
     while script.next_sent().is_some() {}
     // A connection that a peer opens and resets, and one the stack opens and gives up.
@@ -63,13 +68,16 @@ fn every_layer_counts_what_passes_through_it() {
     script.collect();
     let stats = script.stack.stats();
     let ip = stats.ip();
-    assert_eq!((ip.received, ip.fragments_received, ip.reassembled, ip.delivered), (7, 3, 1, 5));
-    assert_eq!((ip.fragments_sent, ip.sent), (2, 5), "a reply that left in two fragments, an ICMP error, a SYN-ACK and two SYNs");
+    assert_eq!((ip.received, ip.fragments_received, ip.reassembled, ip.delivered), (8, 3, 1, 6));
+    assert_eq!((ip.fragments_sent, ip.sent), (2, 6), "an answer that left in two fragments, two ICMP messages, a SYN-ACK and two SYNs");
+    let udp_counts = stats.udp();
+    assert_eq!((udp_counts.received, udp_counts.sent), (1, 1));
     let icmp = stats.icmp();
     assert_eq!((icmp.received, icmp.echoes_answered, icmp.errors_sent, icmp.errors_received), (1, 1, 1, 0));
     let tcp = stats.tcp();
     assert_eq!((tcp.connections_accepted, tcp.connections_opened, tcp.resets_received, tcp.resets_sent, tcp.timeouts), (1, 1, 1, 0, 1));
-    assert_eq!(script.interface.traffic().rx_packets, 7);
+    assert_eq!(script.interface.traffic().rx_packets, 8);
+    let _ = Datagram::to("10.0.0.2:1".parse().unwrap(), Bytes::new());
 }
 
 #[test]

@@ -4,10 +4,10 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tcpip::wire::{icmpv4, icmpv6, ipv6, protocol};
+use tcpip::wire::{icmpv4, icmpv6, ipv4, ipv6, protocol};
 use tcpip::{DropReason, Error, Interface, Offload, Received, Route};
 use tcpip_sim::Script;
-use tcpip_sim::packet::{Ip, Transport, echo_request, icmpv4 as build_icmpv4, icmpv6 as build_icmpv6};
+use tcpip_sim::packet::{Ip, Transport, echo_request, icmpv4 as build_icmpv4, icmpv6 as build_icmpv6, udp};
 use xtun_wire::Checksum;
 
 fn drops(script: &Script, reason: DropReason) -> u64 {
@@ -403,6 +403,22 @@ fn a_device_that_completes_checksums_gets_them_as_they_are() {
     let (_, sent) = script.next_sent().unwrap();
     assert!(!sent.partial && sent.gso.is_none());
     assert!(matches!(sent.parse().transport, Transport::Icmpv4(icmpv4::Message::EchoReply { .. }, _)));
+}
+
+#[test]
+fn a_datagram_for_nobody_is_counted() {
+    let mut script = Script::new();
+    script.inject(&udp("10.0.0.2:4000".parse().unwrap(), "10.0.0.1:53".parse().unwrap(), b"query"));
+    assert_eq!(drops(&script, DropReason::NoSocket), 1);
+    let Transport::Icmpv4(message, quote) = script.expect().transport else { panic!() };
+    assert_eq!(message, icmpv4::Message::DestinationUnreachable { code: icmpv4::unreachable::PORT, mtu: 0 });
+    assert_eq!(ipv4::Header::parse(&quote, true).unwrap().protocol, protocol::UDP);
+    // A protocol that nothing takes.
+    script.sleep(Duration::from_secs(1));
+    script.inject(&Ip::new(Script::peer_v4(), Script::local_v4(), 132).build(b"an association"));
+    assert_eq!(drops(&script, DropReason::Protocol), 1);
+    let Transport::Icmpv4(message, _) = script.expect().transport else { panic!() };
+    assert_eq!(message, icmpv4::Message::DestinationUnreachable { code: icmpv4::unreachable::PROTOCOL, mtu: 0 });
 }
 
 #[test]

@@ -49,7 +49,7 @@ reasons! {
     QueueFull,
     /// The memory limit of the stack is reached.
     MemoryLimit,
-    /// The receive buffer of the connection is full.
+    /// The receive buffer of the connection or socket is full.
     ReceiveBuffer,
     /// The ICMP message is one the stack does not act on.
     IcmpIgnored,
@@ -194,6 +194,22 @@ pub(crate) struct IcmpCounters {
     pub errors_sent: AtomicU64,
 }
 
+/// What UDP has counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UdpCounts {
+    /// Datagrams that reached the queue of a socket.
+    pub received: u64,
+    /// Datagrams that sockets sent.
+    pub sent: u64,
+}
+
+/// The counters of UDP.
+#[derive(Debug, Default)]
+pub(crate) struct UdpCounters {
+    pub received: AtomicU64,
+    pub sent: AtomicU64,
+}
+
 /// The counters of a stack.
 #[derive(Debug)]
 pub struct Stats {
@@ -201,6 +217,7 @@ pub struct Stats {
     pub(crate) total: Counters,
     pub(crate) ip: IpCounters,
     pub(crate) icmp: IcmpCounters,
+    pub(crate) udp: UdpCounters,
     pub(crate) tcp: TcpCounters,
 }
 
@@ -211,6 +228,7 @@ impl Default for Stats {
             total: Counters::default(),
             ip: IpCounters::default(),
             icmp: IcmpCounters::default(),
+            udp: UdpCounters::default(),
             tcp: TcpCounters::default(),
         }
     }
@@ -264,6 +282,11 @@ impl Stats {
             errors_received: read(&self.icmp.errors_received),
             errors_sent: read(&self.icmp.errors_sent),
         }
+    }
+
+    /// What UDP has counted.
+    pub fn udp(&self) -> UdpCounts {
+        UdpCounts { received: self.udp.received.load(Ordering::Relaxed), sent: self.udp.sent.load(Ordering::Relaxed) }
     }
 
     /// What TCP has counted.

@@ -16,6 +16,7 @@ use crate::stats::DropReason;
 use crate::tcp::pmtu::Signal;
 use crate::tcp::{Tuple, demux};
 use crate::time::Instant;
+use crate::udp;
 use crate::wire::{icmpv4, icmpv6, ipv4, ipv6, protocol, tcp};
 
 /// How many errors a second the stack sends.
@@ -315,9 +316,9 @@ fn quoted(quote: &[u8]) -> Option<(u8, IpAddr, IpAddr, &[u8], usize)> {
     }
 }
 
-/// Hands what an error says to the connection that sent the packet it quotes. `quote` is what
-/// follows the header of the error: the packet from its IP header on, as much of it as the
-/// router sent back.
+/// Hands what an error says to whoever sent the packet it quotes: a connection or a socket
+/// that sends datagrams. `quote` is what follows the header of the error: the packet from its
+/// IP header on, as much of it as the router sent back.
 fn to_transport(context: &mut Context<'_>, quote: &[u8], signal: Signal) {
     if signalled(context, quote, signal) {
         context.inner.stats.icmp.errors_received.fetch_add(1, Ordering::Relaxed);
@@ -344,6 +345,7 @@ fn signalled(context: &mut Context<'_>, quote: &[u8], signal: Signal) -> bool {
                 let seq = u32::from_be_bytes([transport[4], transport[5], transport[6], transport[7]]);
                 demux::error(context, Tuple { local, remote }, seq, signal)
             }
+            (protocol::UDP, _) => udp::error(context, local, remote, signal),
             _ => false,
         }
     })
