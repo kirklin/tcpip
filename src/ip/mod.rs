@@ -20,6 +20,7 @@ use crate::address::{scope_v4, scope_v6, valid_source_v4, valid_source_v6};
 use crate::buffer::{Pool, Pressure};
 use crate::error::{Error, Result};
 use crate::port::{Data, Owner, Queued, Received};
+use crate::socket::raw;
 use crate::stack::{Config, Iface, Inner};
 use crate::stats::DropReason;
 use crate::tcp::demux::Batch;
@@ -426,12 +427,15 @@ fn classify(config: &Config, iface: &Iface, dst: IpAddr) -> Option<Local> {
 /// Hands a packet for the stack to what takes its protocol.
 fn deliver<'f>(context: &mut Context<'_>, packet: &Packet<'f>, batch: &mut Batch<'f>) {
     context.inner.stats.ip.delivered.fetch_add(1, Ordering::Relaxed);
+    // Raw sockets get a copy of whatever arrives with their protocol.
+    let taken = raw::input(context, packet);
     match (packet.protocol, packet.dst) {
         (protocol::TCP, _) => batch.push(context, packet),
         (protocol::UDP, _) => udp::input(context, packet),
         (protocol::ICMP, IpAddr::V4(_)) => icmp::input_v4(context, packet),
         (protocol::ICMPV6, IpAddr::V6(_)) => icmp::input_v6(context, packet),
         (protocol::NO_NEXT, IpAddr::V6(_)) => {}
+        _ if taken => {}
         _ => {
             context.dropped(DropReason::Protocol);
             icmp::error(context, packet, icmp::Problem::Protocol);
@@ -766,4 +770,37 @@ fn send_fragments(context: &mut Context<'_>, path: &Path, mut egress: Egress, li
         at += len;
     }
     Ok(())
+}
+
+/// Sends a packet that came with its IP header, `header_len` bytes long, along `path`. The
+/// checksum of an IPv4 header is written; nothing else is changed.
+pub(crate) fn send_whole(context: &mut Context<'_>, path: &Path, packet: Bytes, header_len: usize, owner: Owner) -> Result<()> {
+    let iface = &path.interface;
+    if iface.is_loopback() {
+        let memory = packet.len();
+        context.looped.push_back(Looped { bytes: packet, memory, checksum: Checksum::Unverified, gso: None });
+        return Ok(());
+    }
+    if packet.len() > path.mtu() {
+        context.dropped(DropReason::TooBig);
+        return Err(Error::MessageTooLong);
+    }
+    let mut head: SmallVec<[u8; 128]> = SmallVec::from_slice(&packet[..header_len]);
+    if packet[0] >> 4 == 4 {
+        head[10..12].copy_from_slice(&[0, 0]);
+        let checksum = Sum::ZERO.bytes(&head).checksum();
+        head[10..12].copy_from_slice(&checksum.to_be_bytes());
+    }
+    let body = SmallVec::from_iter([packet.slice(header_len..)]);
+    let queued = Queued { head, body, checksum: Checksum::Valid, gso: None, charge: 0, owner: Some(owner) };
+    context.inner.stats.ip.sent.fetch_add(1, Ordering::Relaxed);
+    push(context, iface, 0, false, queued);
+    Ok(())
+}
+
+/// Routes a transport payload from `src`, or from the address its route gives it, and sends it.
+pub(crate) fn output(context: &mut Context<'_>, src: Option<IpAddr>, egress: Egress) -> Result<()> {
+    let config = context.config.clone();
+    let path = route(&config, egress.dst, src, None)?;
+    send(context, &path, egress)
 }

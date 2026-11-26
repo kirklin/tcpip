@@ -19,6 +19,7 @@ use crate::ip::{self, Context};
 use crate::port::{Port, PortState};
 use crate::random::{Key, Keys, Numbers};
 use crate::socket::icmp::{Echoes, IcmpSocket, Pings};
+use crate::socket::raw::{self, RawSocket};
 use crate::socket::tcp::{Connect, TcpListener};
 use crate::socket::udp::UdpSocket;
 use crate::udp::{self, UdpOptions};
@@ -329,6 +330,7 @@ impl Builder {
                 reassembly_next: AtomicU64::new(u64::MAX),
                 udp: udp::Sockets::new(keys.tables),
                 echoes: Echoes::new(keys.tables),
+                raw: raw::Sockets::new(keys.tables),
                 clock: self.clock,
                 keys,
             }),
@@ -377,6 +379,8 @@ pub(crate) struct Inner {
     pub udp: udp::Sockets,
     /// The echo sockets, and who takes the echo requests for other hosts.
     pub echoes: Echoes,
+    /// The raw sockets.
+    pub raw: raw::Sockets,
     /// The connections that their applications have let go of and that have not ended yet,
     /// in the order they were let go of: where each lives.
     pub let_go: Mutex<BTreeMap<u64, (u32, ConnId)>>,
@@ -619,6 +623,11 @@ impl Stack {
     /// `local`, or from whatever address the route to each destination gives.
     pub fn icmp_bind(&self, local: Option<IpAddr>) -> Result<IcmpSocket> {
         IcmpSocket::bind(self, local)
+    }
+
+    /// A raw socket for the IP protocol with the number `protocol`.
+    pub fn raw_bind(&self, protocol: u8) -> Result<RawSocket> {
+        RawSocket::bind(self, protocol)
     }
 
     /// The counters of the stack.

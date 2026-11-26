@@ -1,10 +1,10 @@
-//! Echo sockets and the echo requests for other hosts.
+//! Echo sockets, the echo requests for other hosts, and raw sockets.
 
 use std::net::IpAddr;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tcpip::wire::{icmpv4, icmpv6, ipv4, protocol};
+use tcpip::wire::{icmpv4, icmpv6, ipv4, ipv6, protocol};
 use tcpip::{Answer, DropReason, Error, Interface, Local, Stack, UdpOptions};
 use tcpip_sim::Script;
 use tcpip_sim::packet::{self, Ip, Sent, Transport, echo_request, udp};
@@ -202,10 +202,58 @@ fn an_echo_socket_on_an_address_sends_from_it_and_takes_only_what_comes_to_it() 
 }
 
 #[test]
+fn a_raw_socket_gets_a_copy_of_what_arrives_with_its_protocol() {
+    let mut script = Script::new();
+    // A protocol the stack knows nothing of.
+    let sctp = script.stack.raw_bind(132).unwrap();
+    let again = script.stack.raw_bind(132).unwrap();
+    assert_eq!((sctp.protocol(), sctp.try_recv()), (132, Err(Error::WouldBlock)));
+    let mut header = Ip::new(Script::peer_v4(), Script::local_v4(), 132);
+    header.tos = 0x20;
+    header.hop_limit = 33;
+    let arriving = header.build(b"an association");
+    script.inject(&arriving);
+    script.expect_nothing();
+    assert_eq!(script.stack.stats().dropped_total(), 0, "nobody is told that the protocol is unknown");
+    for socket in [&sctp, &again] {
+        let packet = socket.try_recv().unwrap();
+        assert_eq!((packet.src, packet.dst, packet.protocol, packet.tos, packet.hop_limit), (Script::peer_v4(), Script::local_v4(), 132, 0x20, 33));
+        assert_eq!((packet.interface, &packet.packet[..], packet.payload_at, &packet.payload()[..]), (script.interface.id(), &arriving[..], 20, &b"an association"[..]));
+    }
+    // The headers of an IPv6 packet end behind its extension headers.
+    let mut header = Ip::new(Script::peer_v6(), Script::local_v6(), 132);
+    header.extensions = Some((protocol::DESTINATION, vec![132, 0, 1, 4, 0, 0, 0, 0]));
+    script.inject(&header.build(b"over six"));
+    let packet = sctp.try_recv().unwrap();
+    assert_eq!((packet.protocol, packet.payload_at, &packet.payload()[..]), (132, 48, &b"over six"[..]));
+    drop(again);
+    // A protocol the stack handles itself: the socket gets its copy, and the stack does
+    // what it always does.
+    let datagrams = script.stack.raw_bind(protocol::UDP).unwrap();
+    let socket = script.stack.udp_bind(Local::Port(53), UdpOptions::default()).unwrap();
+    let datagram = udp("10.0.0.2:4000".parse().unwrap(), "10.0.0.1:53".parse().unwrap(), b"for both");
+    script.inject(&datagram);
+    assert_eq!(&socket.try_recv().unwrap().payload[..], b"for both");
+    assert_eq!(&datagrams.try_recv().unwrap().packet[..], &datagram[..]);
+    script.inject(&udp("10.0.0.2:4000".parse().unwrap(), "10.0.0.1:54".parse().unwrap(), b"for nobody"));
+    assert!(matches!(script.expect().transport, Transport::Icmpv4(icmpv4::Message::DestinationUnreachable { code: icmpv4::unreachable::PORT, .. }, _)));
+    assert_eq!(datagrams.try_recv().unwrap().payload().len(), 8 + 10);
+    // What waits when the socket is closed is let go.
+    script.inject(&datagram);
+    drop((datagrams, socket));
+    assert_eq!(script.stack.memory_used(), 0);
+    script.sleep(Duration::from_secs(1));
+    script.inject(&Ip::new(Script::peer_v4(), Script::local_v4(), 133).build(b"another protocol"));
+    assert_eq!(drops(&script, DropReason::Protocol), 1);
+    assert_eq!(sctp.try_recv(), Err(Error::WouldBlock));
+}
+
+#[test]
 fn at_the_memory_limit_sockets_take_nothing_more() {
     const LIMIT: u64 = 20_000;
     let mut script = Script::with_stack(Stack::builder().memory_limit(LIMIT), Interface::ip().any_address(true));
     let (peer, local) = (Script::peer_v4(), Script::local_v4());
+    let raw = script.stack.raw_bind(132).unwrap();
     let echoes = script.stack.icmp_bind(None).unwrap();
     let pings = script.stack.pings().unwrap();
     echoes.try_send(peer, 1, Bytes::from_static(b"far")).unwrap();
@@ -219,8 +267,10 @@ fn at_the_memory_limit_sockets_take_nothing_more() {
     }
     let used = script.stack.memory_used();
     assert!(used < LIMIT + 1200, "one datagram at most goes past the limit: {used}");
-    // At the limit an echo message and an error are dropped as the datagrams are.
+    // At the limit a copy of a packet, an echo message and an error are dropped as the
+    // datagrams are.
     let arrivals = [
+        Ip::new(peer, local, 132).build(b"an association"),
         echo_reply(peer, local, echoes.id(), 1, b"far"),
         echo_request(peer, ip("192.0.2.7"), 7, 1, b"anyone?"),
         packet::icmpv4(&Ip::new(ip("10.0.0.9"), local, protocol::ICMP), icmpv4::Message::TimeExceeded { code: 0 }, &request.bytes),
@@ -230,16 +280,75 @@ fn at_the_memory_limit_sockets_take_nothing_more() {
         script.inject(arriving);
     }
     script.expect_nothing();
-    assert_eq!((drops(&script, DropReason::MemoryLimit), script.stack.memory_used()), (4, used));
-    assert_eq!((echoes.try_recv(), pings.try_recv()), (Err(Error::WouldBlock), Err(Error::WouldBlock)));
+    assert_eq!((drops(&script, DropReason::MemoryLimit), script.stack.memory_used()), (5, used));
+    assert_eq!((raw.try_recv(), echoes.try_recv(), pings.try_recv()), (Err(Error::WouldBlock), Err(Error::WouldBlock), Err(Error::WouldBlock)));
     // Below it they are taken again.
     while datagrams.try_recv().is_ok() {}
     for arriving in &arrivals {
         script.inject(arriving);
     }
+    assert_eq!(&raw.try_recv().unwrap().payload()[..], b"an association");
     assert_eq!(echoes.try_recv().unwrap().answer, Answer::Echo);
     assert_eq!(echoes.try_recv().unwrap().answer, Answer::HopsExceeded);
     assert_eq!(&pings.try_recv().unwrap().payload[..], b"anyone?");
     assert_eq!(&datagrams.try_recv().unwrap().payload[..], &[1u8; 1000][..]);
-    assert_eq!(drops(&script, DropReason::MemoryLimit), 4);
+    assert_eq!(drops(&script, DropReason::MemoryLimit), 5);
+}
+
+#[test]
+fn a_raw_socket_sends_behind_a_header_of_the_stack_or_of_its_own() {
+    let mut script = Script::new();
+    let socket = script.stack.raw_bind(132).unwrap();
+    socket.set_tos(0x08);
+    socket.set_hop_limit(9);
+    for (peer, local) in [(Script::peer_v4(), Script::local_v4()), (Script::peer_v6(), Script::local_v6())] {
+        socket.try_send(None, peer, Bytes::from_static(b"a chunk")).unwrap();
+        script.collect();
+        let packet = script.expect();
+        assert_eq!((packet.src, packet.dst, packet.protocol, packet.tos, packet.hop_limit, &packet.payload[..]), (local, peer, 132, 0x08, 9, &b"a chunk"[..]));
+    }
+    // From an address the application names.
+    socket.try_send(Some(ip("10.0.0.1")), Script::peer_v4(), Bytes::new()).unwrap();
+    script.collect();
+    assert_eq!(script.expect().src, ip("10.0.0.1"));
+    // A payload that is longer than the link takes goes in fragments.
+    socket.try_send(None, Script::peer_v4(), Bytes::from(vec![7u8; 3000])).unwrap();
+    script.collect();
+    let mut sizes = Vec::new();
+    while let Some((_, sent)) = script.next_sent() {
+        sizes.push(sent.bytes.len());
+    }
+    assert_eq!(sizes, [1500, 1500, 60]);
+    // A whole packet of the application's making goes where its header says, with the
+    // checksum of the header filled in and nothing else touched.
+    let mut header = Ip::new(ip("10.0.0.1"), ip("203.0.113.5"), 132);
+    header.id = 0x4242;
+    header.hop_limit = 3;
+    let mut whole = header.build(b"made by hand");
+    whole[10..12].copy_from_slice(&[0, 0]);
+    socket.try_send_packet(Bytes::from(whole)).unwrap();
+    script.collect();
+    let packet = script.expect();
+    assert_eq!((packet.src, packet.dst, packet.id, packet.hop_limit, &packet.payload[..]), (ip("10.0.0.1"), ip("203.0.113.5"), 0x4242, 3, &b"made by hand"[..]));
+    let v6 = Ip::new(ip("fd00::1"), ip("2001:db8::5"), 132).build(b"made by hand");
+    socket.try_send_packet(Bytes::from(v6.clone())).unwrap();
+    script.collect();
+    let (_, sent) = script.next_sent().unwrap();
+    assert_eq!(sent.bytes, v6);
+    assert_eq!(ipv6::Header::parse(&sent.bytes).unwrap().next_header, 132);
+    // What is no packet, or not as long as it says, is refused; so is one the link does
+    // not take.
+    assert_eq!(socket.try_send_packet(Bytes::from_static(b"\x45\x00")), Err(Error::InvalidInput));
+    assert_eq!(socket.try_send_packet(Bytes::from_static(b"\x10\x00\x00\x00")), Err(Error::InvalidInput));
+    let mut long = Ip::new(ip("10.0.0.1"), ip("203.0.113.5"), 132).build(b"data");
+    long.extend_from_slice(b"more than it says");
+    assert_eq!(socket.try_send_packet(Bytes::from(long)), Err(Error::InvalidInput));
+    assert_eq!(socket.try_send_packet(Bytes::from(Ip::new(ip("10.0.0.1"), ip("203.0.113.5"), 132).build(&[0u8; 1481]))), Err(Error::MessageTooLong));
+    // Between sockets of one stack.
+    let mut to_self = Ip::new(ip("10.0.0.1"), ip("10.0.0.1"), 132).build(b"to myself");
+    to_self[10..12].copy_from_slice(&[0, 0]);
+    socket.try_send_packet(Bytes::from(to_self)).unwrap();
+    assert_eq!(&socket.try_recv().unwrap().payload()[..], b"to myself");
+    assert_eq!(script.stack.memory_used(), 0);
+    script.expect_nothing();
 }
