@@ -5,13 +5,15 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use bytes::Bytes;
 use hashbrown::HashMap;
 use smallvec::SmallVec;
 use xtun_wire::Checksum;
 use xtun_wire::checksum::Sum;
 
 use super::{Context, Egress, Local, Packet, route, send};
-use crate::error::Error;
+use crate::error::{Error, Result};
+use crate::port::Owner;
 use crate::stats::DropReason;
 use crate::tcp::pmtu::Signal;
 use crate::tcp::{Tuple, demux};
@@ -29,6 +31,8 @@ const PER_DESTINATION: Duration = Duration::from_secs(1);
 const DESTINATIONS: usize = 1024;
 /// How long an IPv4 error message is at most, IP header included (RFC 1812, section 4.3.2.3).
 const QUOTE_V4: usize = 576;
+/// The type of an ICMP echo request over IPv4 (RFC 792).
+const ECHO_REQUEST_V4: u8 = 8;
 
 /// Keeps the stack from sending errors faster than it should.
 #[derive(Debug)]
@@ -295,6 +299,56 @@ fn echo_reply(context: &mut Context<'_>, packet: &Packet<'_>, id: u16, seq: u16)
     }
 }
 
+/// An echo request or reply to send.
+pub(crate) struct Echo {
+    /// Where it comes from; the address that the route gives where none is named.
+    pub src: Option<IpAddr>,
+    pub dst: IpAddr,
+    /// The interface it leaves through, where the routes are not to decide.
+    pub via: Option<u32>,
+    /// Whether it is a reply.
+    pub reply: bool,
+    pub id: u16,
+    pub seq: u16,
+    pub payload: Bytes,
+    pub tos: u8,
+    pub hop_limit: u8,
+    /// The socket that counts it while it waits for its device.
+    pub owner: Option<Owner>,
+}
+
+/// Sends an echo request or reply.
+pub(crate) fn send_echo(context: &mut Context<'_>, echo: Echo) -> Result<()> {
+    if echo.src.is_some_and(|src| src.is_ipv4() != echo.dst.is_ipv4()) || echo.dst.is_unspecified() {
+        return Err(Error::InvalidInput);
+    }
+    let config = context.config.clone();
+    let path = route(&config, echo.dst, echo.src, echo.via)?;
+    let mut egress = Egress::new(echo.dst, if echo.dst.is_ipv4() { protocol::ICMP } else { protocol::ICMPV6 });
+    egress.tos = echo.tos;
+    egress.hop_limit = Some(echo.hop_limit);
+    egress.may_fragment = true;
+    egress.mtu = context.inner.path_mtus.get(echo.dst, context.now).unwrap_or(0);
+    egress.owner = echo.owner.filter(|_| !path.interface.is_loopback());
+    let (id, seq, data) = (echo.id, echo.seq, &echo.payload);
+    let mut header = [0u8; 8];
+    match (path.src, echo.dst) {
+        (IpAddr::V4(_), IpAddr::V4(_)) => {
+            let message = if echo.reply { icmpv4::Message::EchoReply { id, seq } } else { icmpv4::Message::EchoRequest { id, seq } };
+            message.emit(Sum::ZERO.bytes(data), &mut header);
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            let message = if echo.reply { icmpv6::Message::EchoReply { id, seq } } else { icmpv6::Message::EchoRequest { id, seq } };
+            message.emit(src, dst, Sum::ZERO.bytes(data), data.len(), &mut header);
+        }
+        _ => return Err(Error::InvalidInput),
+    }
+    egress.header = SmallVec::from_slice(&header);
+    egress.body = SmallVec::from_iter([echo.payload]);
+    egress.checksum = Checksum::Valid;
+    send(context, &path, egress)
+}
+
 /// The packet an error quotes, as far as it tells whose it was: its protocol, where it came
 /// from and where it went, what follows its IP header, and how long it was.
 fn quoted(quote: &[u8]) -> Option<(u8, IpAddr, IpAddr, &[u8], usize)> {
@@ -316,20 +370,21 @@ fn quoted(quote: &[u8]) -> Option<(u8, IpAddr, IpAddr, &[u8], usize)> {
     }
 }
 
-/// Hands what an error says to whoever sent the packet it quotes: a connection or a socket
-/// that sends datagrams. `quote` is what follows the header of the error: the packet from its
-/// IP header on, as much of it as the router sent back.
-fn to_transport(context: &mut Context<'_>, quote: &[u8], signal: Signal) {
-    if signalled(context, quote, signal) {
+/// Hands what an error says to whoever sent the packet it quotes: a connection, a socket
+/// that sends datagrams, or a socket that sends echo requests. `quote` is what follows the
+/// header of the error: the packet from its IP header on, as much of it as the router sent
+/// back.
+fn to_transport(context: &mut Context<'_>, error: &Packet<'_>, quote: &[u8], signal: Signal) {
+    if signalled(context, (error.src, error.hop_limit), quote, signal) {
         context.inner.stats.icmp.errors_received.fetch_add(1, Ordering::Relaxed);
     } else {
         context.dropped(DropReason::IcmpUnmatched);
     }
 }
 
-/// Hands `signal` about the packet that begins with `quote` to whoever sent it. Returns
-/// whether there is such a sender.
-fn signalled(context: &mut Context<'_>, quote: &[u8], signal: Signal) -> bool {
+/// Hands `signal` about the packet that begins with `quote` to whoever sent it, as it came
+/// from the address `from.0` with `from.1` hops left. Returns whether there is such a sender.
+fn signalled(context: &mut Context<'_>, from: (IpAddr, u8), quote: &[u8], signal: Signal) -> bool {
     quoted(quote).is_some_and(|(protocol, src, dst, transport, total)| {
         if transport.len() < 8 {
             return false;
@@ -346,6 +401,9 @@ fn signalled(context: &mut Context<'_>, quote: &[u8], signal: Signal) -> bool {
                 demux::error(context, Tuple { local, remote }, seq, signal)
             }
             (protocol::UDP, _) => udp::error(context, local, remote, signal),
+            // An echo request: its identifier and sequence number follow its checksum.
+            (protocol::ICMP, IpAddr::V4(_)) if transport[0] == ECHO_REQUEST_V4 => context.inner.echoes.error(context, from, src, word(4), word(6), signal),
+            (protocol::ICMPV6, IpAddr::V6(_)) if transport[0] == icmpv6::kind::ECHO_REQUEST => context.inner.echoes.error(context, from, src, word(4), word(6), signal),
             _ => false,
         }
     })
@@ -359,8 +417,12 @@ pub(crate) fn input_v4(context: &mut Context<'_>, packet: &Packet<'_>) {
         Err(_) => return context.dropped(DropReason::TransportHeader),
     };
     context.inner.stats.icmp.received.fetch_add(1, Ordering::Relaxed);
+    let echoes = &context.inner.echoes;
     match message {
         icmpv4::Message::EchoRequest { id, seq } if packet.local == Local::Unicast => echo_reply(context, packet, id, seq),
+        // One for another host is the application's to answer.
+        icmpv4::Message::EchoRequest { id, seq } if packet.local == Local::Any && echoes.request(context, packet, id, seq) => {}
+        icmpv4::Message::EchoReply { id, seq } if echoes.reply(context, packet, id, seq) => {}
         // An echo request that went to many is left unanswered, as hosts commonly do.
         icmpv4::Message::EchoRequest { .. } | icmpv4::Message::EchoReply { .. } => context.dropped(DropReason::NoSocket),
         icmpv4::Message::DestinationUnreachable { code, mtu } => {
@@ -372,10 +434,11 @@ pub(crate) fn input_v4(context: &mut Context<'_>, packet: &Packet<'_>) {
                 unreachable::NETWORK | 6 | 9 | 11 => Signal::Soft(Error::NetworkUnreachable),
                 _ => Signal::Soft(Error::HostUnreachable),
             };
-            to_transport(context, &packet.payload()[icmpv4::HEADER_LEN..], signal);
+            to_transport(context, packet, &packet.payload()[icmpv4::HEADER_LEN..], signal);
         }
+        icmpv4::Message::TimeExceeded { code: icmpv4::time_exceeded::HOPS } => to_transport(context, packet, &packet.payload()[icmpv4::HEADER_LEN..], Signal::HopsExceeded),
         icmpv4::Message::TimeExceeded { .. } | icmpv4::Message::ParameterProblem { .. } => {
-            to_transport(context, &packet.payload()[icmpv4::HEADER_LEN..], Signal::Soft(Error::HostUnreachable));
+            to_transport(context, packet, &packet.payload()[icmpv4::HEADER_LEN..], Signal::Soft(Error::HostUnreachable));
         }
         // Source quench is among these: it is passed over without a word (RFC 6633).
         icmpv4::Message::Redirect { .. } | icmpv4::Message::Other { .. } => context.dropped(DropReason::IcmpIgnored),
@@ -394,8 +457,12 @@ pub(crate) fn input_v6(context: &mut Context<'_>, packet: &Packet<'_>) {
         return context.dropped(DropReason::TransportChecksum);
     }
     context.inner.stats.icmp.received.fetch_add(1, Ordering::Relaxed);
+    let echoes = &context.inner.echoes;
     match message {
         icmpv6::Message::EchoRequest { id, seq } if packet.local != Local::Any => echo_reply(context, packet, id, seq),
+        // One for another host is the application's to answer.
+        icmpv6::Message::EchoRequest { id, seq } if echoes.request(context, packet, id, seq) => {}
+        icmpv6::Message::EchoReply { id, seq } if echoes.reply(context, packet, id, seq) => {}
         icmpv6::Message::EchoRequest { .. } | icmpv6::Message::EchoReply { .. } => context.dropped(DropReason::NoSocket),
         icmpv6::Message::DestinationUnreachable { code } => {
             let signal = match code {
@@ -403,11 +470,12 @@ pub(crate) fn input_v6(context: &mut Context<'_>, packet: &Packet<'_>) {
                 icmpv6::unreachable::NO_ROUTE => Signal::Soft(Error::NetworkUnreachable),
                 _ => Signal::Soft(Error::HostUnreachable),
             };
-            to_transport(context, &payload[icmpv6::HEADER_LEN..], signal);
+            to_transport(context, packet, &payload[icmpv6::HEADER_LEN..], signal);
         }
-        icmpv6::Message::PacketTooBig { mtu } => to_transport(context, &payload[icmpv6::HEADER_LEN..], Signal::TooBig { mtu: mtu as usize, packet: 0 }),
+        icmpv6::Message::PacketTooBig { mtu } => to_transport(context, packet, &payload[icmpv6::HEADER_LEN..], Signal::TooBig { mtu: mtu as usize, packet: 0 }),
+        icmpv6::Message::TimeExceeded { code: icmpv6::time_exceeded::HOPS } => to_transport(context, packet, &payload[icmpv6::HEADER_LEN..], Signal::HopsExceeded),
         icmpv6::Message::TimeExceeded { .. } | icmpv6::Message::ParameterProblem { .. } => {
-            to_transport(context, &payload[icmpv6::HEADER_LEN..], Signal::Soft(Error::HostUnreachable));
+            to_transport(context, packet, &payload[icmpv6::HEADER_LEN..], Signal::Soft(Error::HostUnreachable));
         }
         icmpv6::Message::Other { .. } => context.dropped(DropReason::IcmpIgnored),
     }

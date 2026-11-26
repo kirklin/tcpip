@@ -38,6 +38,8 @@ pub(crate) const BASE_MSS: u32 = 1024;
 pub(crate) enum Signal {
     /// The destination cannot be reached at the moment, for a reason that may pass.
     Soft(Error),
+    /// The packet ran out of hops on its way.
+    HopsExceeded,
     /// Nothing at the destination takes the packet.
     Refused,
     /// A link on the path takes packets of `mtu` bytes at most; zero if the router did not

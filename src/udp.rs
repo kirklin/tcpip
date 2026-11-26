@@ -364,6 +364,7 @@ pub(crate) fn error(context: &mut Context<'_>, local: SocketAddr, remote: Socket
     if socket.peer() == Some(remote) {
         let error = match signal {
             Signal::Soft(error) => Some(error),
+            Signal::HopsExceeded => Some(Error::HostUnreachable),
             Signal::Refused => Some(Error::ConnectionRefused),
             Signal::TooBig { .. } => socket.options.dont_fragment.then_some(Error::MessageTooLong),
         };

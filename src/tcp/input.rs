@@ -77,6 +77,7 @@ pub(crate) fn signal(context: &mut Context<'_>, conn: &mut Tcb, signal: Signal) 
         // The connection goes on: the way may come back. The application can ask what was
         // said, and a connection that gives up in the end says so.
         Signal::Soft(error) => conn.soft_error = Some(error),
+        Signal::HopsExceeded => conn.soft_error = Some(Error::HostUnreachable),
         // Nobody takes the connection there. One that is set up was taken once, and an
         // error that says otherwise is no more than a hint.
         Signal::Refused if handshake => conn.fail(context, Error::ConnectionRefused),

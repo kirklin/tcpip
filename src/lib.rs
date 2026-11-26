@@ -25,6 +25,7 @@ pub use address::Prefix;
 pub use drive::drive;
 pub use error::{Error, Result};
 pub use port::{Data, Port, Received, Transmit};
+pub use socket::icmp::{Answer, IcmpSocket, Ping, Pings, Reply};
 #[cfg(feature = "tokio")]
 pub use socket::io::{ReadHalf, WriteHalf};
 pub use socket::tcp::{Connect, Incoming, Reject, TcpListener, TcpStream, Unreachable};

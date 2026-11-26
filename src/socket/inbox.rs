@@ -108,6 +108,11 @@ impl<T> Inbox<T> {
             waker.wake();
         }
     }
+
+    /// How many items wait.
+    pub fn len(&self) -> usize {
+        self.queue().items.len()
+    }
 }
 
 #[cfg(test)]
@@ -138,7 +143,7 @@ mod tests {
         assert!(inbox.push(&memory, 1, 150, &mut wakers));
         assert_eq!(wakers.len(), 1, "whoever waited is to be woken");
         assert!(!inbox.push(&memory, 2, 10, &mut wakers));
-        assert_eq!(memory.used(), 150);
+        assert_eq!((inbox.len(), memory.used()), (1, 150));
         assert_eq!(inbox.pop(&memory, None), Some(1));
         assert!(inbox.push(&memory, 2, 60, &mut wakers));
         assert!(inbox.push(&memory, 3, 40, &mut wakers));
@@ -151,7 +156,7 @@ mod tests {
         assert_eq!(inbox.pop_many(&memory, 8, &mut Vec::new(), Some(&waker)), 0);
         assert!(inbox.push(&memory, 5, 10, &mut Vec::new()));
         inbox.close(&memory);
-        assert_eq!(memory.used(), 0);
+        assert_eq!((inbox.len(), memory.used()), (0, 0));
         assert!(!inbox.push(&memory, 6, 1, &mut wakers));
         assert_eq!(count.0.load(Ordering::Relaxed), 0, "the wakers that were handed out are the caller's to wake");
     }

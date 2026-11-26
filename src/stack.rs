@@ -18,6 +18,7 @@ use crate::ip::route::{Hop, Routes};
 use crate::ip::{self, Context};
 use crate::port::{Port, PortState};
 use crate::random::{Key, Keys, Numbers};
+use crate::socket::icmp::{Echoes, IcmpSocket, Pings};
 use crate::socket::tcp::{Connect, TcpListener};
 use crate::socket::udp::UdpSocket;
 use crate::udp::{self, UdpOptions};
@@ -327,6 +328,7 @@ impl Builder {
                 reassembly: Mutex::new(Reassembly::new(keys.tables)),
                 reassembly_next: AtomicU64::new(u64::MAX),
                 udp: udp::Sockets::new(keys.tables),
+                echoes: Echoes::new(keys.tables),
                 clock: self.clock,
                 keys,
             }),
@@ -373,6 +375,8 @@ pub(crate) struct Inner {
     reassembly_next: AtomicU64,
     /// The UDP sockets.
     pub udp: udp::Sockets,
+    /// The echo sockets, and who takes the echo requests for other hosts.
+    pub echoes: Echoes,
     /// The connections that their applications have let go of and that have not ended yet,
     /// in the order they were let go of: where each lives.
     pub let_go: Mutex<BTreeMap<u64, (u32, ConnId)>>,
@@ -603,6 +607,18 @@ impl Stack {
     /// Binds a UDP socket to `local`. A port of zero is one for the stack to choose.
     pub fn udp_bind(&self, local: Local, options: UdpOptions) -> Result<UdpSocket> {
         UdpSocket::bind(self, local, options)
+    }
+
+    /// The echo requests that arrive for addresses that are not the stack's, on interfaces
+    /// that take packets to every address. There is one such queue at a time.
+    pub fn pings(&self) -> Result<Pings> {
+        Pings::open(self)
+    }
+
+    /// A socket that sends echo requests and receives what comes back for them: from
+    /// `local`, or from whatever address the route to each destination gives.
+    pub fn icmp_bind(&self, local: Option<IpAddr>) -> Result<IcmpSocket> {
+        IcmpSocket::bind(self, local)
     }
 
     /// The counters of the stack.

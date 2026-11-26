@@ -17,7 +17,7 @@ use xtun_wire::checksum::Sum;
 use xtun_wire::{Checksum, Gso};
 
 use crate::address::{scope_v4, scope_v6, valid_source_v4, valid_source_v6};
-use crate::buffer::Pressure;
+use crate::buffer::{Pool, Pressure};
 use crate::error::{Error, Result};
 use crate::port::{Data, Owner, Queued, Received};
 use crate::stack::{Config, Iface, Inner};
@@ -156,6 +156,20 @@ impl<'a> Packet<'a> {
         match self.origin {
             Origin::Handed { bytes, .. } => SmallVec::from_iter([bytes.slice_ref(part)]),
             Origin::Lent => inner.pool.copy(part).into_iter().map(|chunk| chunk.bytes).collect(),
+        }
+    }
+
+    /// The bytes of `part`, a part of `data`, to keep in one piece, and how much memory is
+    /// counted for them: a slice of the memory that was handed over, or a copy where that
+    /// memory is only lent or much larger than the part.
+    pub fn keep_whole(&self, inner: &Inner, part: &'a [u8]) -> (Bytes, usize) {
+        match self.origin {
+            Origin::Handed { bytes, memory } if !Pool::worth_copying(part.len(), memory) => (bytes.slice_ref(part), memory),
+            _ => {
+                let mut block = inner.pool.whole(part.len());
+                block.put(part);
+                block.freeze()
+            }
         }
     }
 }
