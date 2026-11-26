@@ -34,6 +34,7 @@ use crate::sync::{Mutex, RwLock};
 use crate::tcp::listen::{ListenOptions, Listeners, Local};
 use crate::tcp::output::ResetLimiter;
 use crate::tcp::ports::Ports;
+use crate::tcp::probe::Probe;
 use crate::tcp::shard::{Alarm, ConnId, ShardCell};
 use crate::tcp::{TcpOptions, Tuple, demux, fastopen, pmtu};
 use crate::time::Instant;
@@ -357,6 +358,7 @@ pub struct Builder {
     connections: usize,
     let_go: usize,
     clock: Option<Clock>,
+    probe: Option<Arc<dyn Probe>>,
 }
 
 impl std::fmt::Debug for Builder {
@@ -422,6 +424,13 @@ impl Builder {
         self
     }
 
+    /// Code that is told what happens to the connections of the stack: their states, their
+    /// windows, what they lose and send again, and the round trips they measure.
+    pub fn probe(mut self, probe: Arc<dyn Probe>) -> Builder {
+        self.probe = Some(probe);
+        self
+    }
+
     /// What every random choice of the stack derives from. A stack that faces a network needs a
     /// seed that nobody else knows; a simulation gives the same seed to get the same run.
     pub fn seed(mut self, seed: [u8; 32]) -> Builder {
@@ -469,6 +478,7 @@ impl Builder {
                 limits: Limits { connections: self.connections, let_go: self.let_go },
                 let_go: Mutex::new(BTreeMap::new()),
                 let_go_order: AtomicU64::new(0),
+                probe: self.probe,
                 resets: Mutex::new(ResetLimiter::new(now)),
                 fast_open: Mutex::new(fastopen::Cache::new(keys.tables)),
                 path_mtus: pmtu::Paths::new(keys.tables),
@@ -535,6 +545,8 @@ pub(crate) struct Inner {
     pub let_go: Mutex<BTreeMap<u64, (u32, ConnId)>>,
     /// Counts the connections that applications let go of.
     pub let_go_order: AtomicU64,
+    /// Who is told what happens to connections.
+    pub probe: Option<Arc<dyn Probe>>,
     clock: Option<Clock>,
     /// Those who wait for the timers of the stack.
     alarm: Arc<Alarm>,
@@ -679,7 +691,7 @@ impl Stack {
     /// A stack with a seed of zeros, a memory limit of 256 MiB and 64 shards, to be changed
     /// before it is built.
     pub fn builder() -> Builder {
-        Builder { seed: [0; 32], memory_limit: 256 << 20, shards: 64, connections: 262_144, let_go: 16_384, clock: None }
+        Builder { seed: [0; 32], memory_limit: 256 << 20, shards: 64, connections: 262_144, let_go: 16_384, clock: None, probe: None }
     }
 
     /// Adds an interface.

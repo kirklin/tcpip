@@ -269,6 +269,9 @@ impl Shard {
     /// then goes back to its place with its timers set, or lingers, or is gone.
     pub fn settle(&mut self, context: &mut Context<'_>, mut conn: Box<Tcb>) {
         super::output::run(context, &mut conn);
+        if let Some(probe) = &context.inner.probe {
+            super::probe::report(probe.as_ref(), context.now, &mut conn);
+        }
         let id = conn.id;
         match conn.state {
             State::Closed | State::TimeWait => {

@@ -10,6 +10,7 @@ pub(crate) mod listen;
 pub(crate) mod output;
 pub(crate) mod pmtu;
 pub(crate) mod ports;
+pub mod probe;
 pub(crate) mod rate;
 pub(crate) mod recovery;
 pub(crate) mod recv;

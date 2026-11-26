@@ -9,6 +9,7 @@ use std::time::Duration;
 use super::congestion::{self, Congestion};
 use super::listen::Listener;
 use super::pmtu::{self, Search};
+use super::probe::Told;
 use super::rate::{Pace, PipeAck, Rate};
 use super::recovery::Recovery;
 use super::recv::Receiver;
@@ -236,6 +237,8 @@ pub(crate) struct Tcb {
     pub timers: Timers,
     /// The moment the connection waits for in the timer wheel of its shard, in milliseconds.
     pub wheel_at: Option<u64>,
+    /// What the probe of the stack was last told of the connection.
+    pub told: Told,
     /// Which of the connections that their applications have let go of this one is; none
     /// for a connection that an application holds.
     pub let_go: Option<u64>,
@@ -407,6 +410,7 @@ impl Tcb {
             in_table: false,
             timers: Timers::default(),
             wheel_at: None,
+            told: Told::new(),
             let_go: None,
             probe: None,
             keepalives: 0,

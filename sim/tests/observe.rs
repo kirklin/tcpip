@@ -1,14 +1,20 @@
-//! What a stack tells about itself: its counters and its connections.
+//! What a stack tells about itself: its counters, its connections, and the record of what
+//! happens to them.
 
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use tcpip::tcp::State;
+use tcpip::tcp::probe::Probe;
 use tcpip::wire::tcp::Flags;
-use tcpip::{Datagram, Interface, ListenOptions, Local, Stack, TcpOptions, UdpOptions};
+use tcpip::{Datagram, Instant, Interface, ListenOptions, Local, Stack, TcpOptions, UdpOptions};
 use tcpip_sim::packet::{echo_request, fragments, udp};
 use tcpip_sim::{Peer, Script, now};
+
+const SYN: Flags = Flags::SYN;
+const ACK: Flags = Flags::ACK;
 
 #[test]
 fn the_connections_of_a_stack_can_be_listed() {
@@ -39,6 +45,77 @@ fn the_connections_of_a_stack_can_be_listed() {
     assert!(script.stack.connections().iter().any(|connection| connection.info.state == State::Closed));
     drop(first);
     assert_eq!((script.stack.connections().len(), script.stack.connection_count()), (3, 3));
+}
+
+/// A probe that writes down what it is told.
+#[derive(Default)]
+struct Log(Mutex<Vec<String>>);
+
+impl Log {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+impl Probe for Log {
+    fn state(&self, now: Instant, _local: SocketAddr, remote: SocketAddr, from: State, to: State) {
+        self.0.lock().unwrap().push(format!("{} {}: {from:?} to {to:?}", now.as_millis(), remote.port()));
+    }
+
+    fn window(&self, _now: Instant, _local: SocketAddr, _remote: SocketAddr, window: u32, threshold: u32) {
+        self.0.lock().unwrap().push(format!("window {window} threshold {}", if threshold == u32::MAX { "none".into() } else { threshold.to_string() }));
+    }
+
+    fn lost(&self, _now: Instant, _local: SocketAddr, _remote: SocketAddr, bytes: u64) {
+        self.0.lock().unwrap().push(format!("lost {bytes}"));
+    }
+
+    fn sent_again(&self, _now: Instant, _local: SocketAddr, _remote: SocketAddr, bytes: u64) {
+        self.0.lock().unwrap().push(format!("again {bytes}"));
+    }
+
+    fn round_trip(&self, _now: Instant, _local: SocketAddr, _remote: SocketAddr, latest: Duration, smoothed: Duration) {
+        self.0.lock().unwrap().push(format!("round trip {} smoothed {}", latest.as_millis(), smoothed.as_millis()));
+    }
+}
+
+#[test]
+fn a_probe_is_told_what_happens_to_a_connection() {
+    let log = Arc::new(Log::default());
+    let mut script = Script::with_stack(Stack::builder().seed([3; 32]).probe(log.clone()), Interface::ip());
+    let options = TcpOptions { congestion: tcpip::tcp::Algorithm::Reno, ..TcpOptions::default() };
+    let listener = script.stack.tcp_listen(Local::Port(80), ListenOptions { connection: options, ..ListenOptions::default() }).unwrap();
+    let mut peer = Peer::v4(80);
+    // The handshake, with twenty milliseconds between the stack's answer and the peer's.
+    peer.send(&mut script, SYN, b"");
+    peer.expect(&mut script);
+    script.sleep(Duration::from_millis(20));
+    peer.send(&mut script, ACK, b"");
+    let stream = now(listener.try_accept().unwrap().accept()).unwrap();
+    assert_eq!(log.take(), [
+        format!("0 {}: Closed to SynReceived", peer.addr.port()),
+        "window 14600 threshold none".into(),
+        format!("20 {}: SynReceived to Established", peer.addr.port()),
+        "round trip 20 smoothed 20".into(),
+    ]);
+    // Data that nobody acknowledges: the timer runs out, the data counts as lost and goes
+    // again, and the window starts over.
+    script.write(&stream, &[7u8; 1000]);
+    peer.expect(&mut script);
+    assert!(log.take().is_empty());
+    script.sleep(Duration::from_millis(250));
+    assert_eq!(log.take(), ["window 1460 threshold 2920", "lost 1000", "again 1000"]);
+    // The peer acknowledges, and then closes; the stack closes too and lingers.
+    peer.expect(&mut script);
+    peer.send(&mut script, ACK, b"");
+    assert_eq!(log.take(), ["window 2460 threshold 2920"]);
+    peer.send(&mut script, ACK | Flags::FIN, b"");
+    stream.try_shutdown().unwrap();
+    script.collect();
+    let told = log.take();
+    assert_eq!(told, [format!("270 {}: Established to CloseWait", peer.addr.port()), format!("270 {}: CloseWait to LastAck", peer.addr.port())]);
+    // A stack without a probe goes the same way and tells nobody.
+    drop(stream);
 }
 
 #[test]

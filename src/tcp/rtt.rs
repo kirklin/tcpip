@@ -21,8 +21,12 @@ pub(crate) struct Rtt {
     srtt: Option<Duration>,
     /// The smoothed deviation of the measurements from `srtt`.
     rttvar: Duration,
+    /// The latest measurement.
+    latest: Duration,
     /// The smallest measurement of the last five minutes, and when it was made.
     min: Option<(Duration, Instant)>,
+    /// How many measurements were made.
+    samples: u64,
 }
 
 impl Default for Rtt {
@@ -33,13 +37,15 @@ impl Default for Rtt {
 
 impl Rtt {
     pub fn new() -> Rtt {
-        Rtt { srtt: None, rttvar: Duration::ZERO, min: None }
+        Rtt { srtt: None, rttvar: Duration::ZERO, latest: Duration::ZERO, min: None, samples: 0 }
     }
 
     /// Takes a measurement made at `now`.
     pub fn sample(&mut self, now: Instant, measured: Duration) {
         // A clock of one millisecond measures a fast path as zero; a round trip takes time.
         let measured = measured.max(Duration::from_micros(1));
+        self.latest = measured;
+        self.samples += 1;
         match self.srtt {
             None => {
                 self.srtt = Some(measured);
@@ -67,9 +73,19 @@ impl Rtt {
         self.rttvar
     }
 
+    /// The latest measurement.
+    pub fn latest(&self) -> Duration {
+        self.latest
+    }
+
     /// The smallest measurement of the last five minutes.
     pub fn min(&self) -> Option<Duration> {
         self.min.map(|(min, _)| min)
+    }
+
+    /// How many measurements were made.
+    pub fn samples(&self) -> u64 {
+        self.samples
     }
 
     /// The retransmission timeout: SRTT + max(200 ms, 4 * RTTVAR), in whole milliseconds and
@@ -112,7 +128,7 @@ mod tests {
         rtt.sample(now, ms(200));
         assert_eq!((rtt.smoothed(), rtt.variation()), (Some(Duration::from_micros(112_500)), Duration::from_micros(62_500)));
         assert_eq!(rtt.rto(), ms(362), "112.5 and 250, in whole milliseconds");
-        assert_eq!(rtt.min(), Some(ms(100)));
+        assert_eq!((rtt.latest(), rtt.min(), rtt.samples()), (ms(200), Some(ms(100)), 2));
     }
 
     #[test]
