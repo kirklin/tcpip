@@ -24,7 +24,7 @@ pub(crate) const VALID: Duration = Duration::from_secs(128);
 const SIZES: [u16; 8] = [216, 536, 1220, 1300, 1380, 1420, 1440, 1460];
 
 /// The bits of a timestamp that carry what the SYN offered.
-const OFFER_BITS: u32 = 0x1f;
+const OFFER_BITS: u32 = 0x3f;
 
 /// What a SYN offered besides its segment size, as far as a timestamp carries it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +32,7 @@ pub(crate) struct Offer {
     /// How far the peer shifts its window, if it offered to scale windows.
     pub window_scale: Option<u8>,
     pub sack: bool,
+    pub ecn: bool,
 }
 
 fn hash(keys: &Keys, tuple: &Tuple, peer_seq: u32, period: u64) -> u32 {
@@ -62,9 +63,9 @@ pub(crate) fn check(keys: &Keys, tuple: &Tuple, peer_seq: u32, cookie: u32, now:
 
 /// The timestamp for the answer to a SYN: the latest one before `timestamp`, or `timestamp`
 /// itself, that has what the SYN offered in its lowest bits. A round trip that is measured
-/// by its echo comes out longer than it was, by 31 ms at most, and never shorter.
+/// by its echo comes out longer than it was, by 63 ms at most, and never shorter.
 pub(crate) fn stamp(timestamp: u32, offer: Offer) -> u32 {
-    let bits = u32::from(offer.window_scale.map_or(0xf, |shift| shift.min(14))) | u32::from(offer.sack) << 4;
+    let bits = u32::from(offer.window_scale.map_or(0xf, |shift| shift.min(14))) | u32::from(offer.sack) << 4 | u32::from(offer.ecn) << 5;
     let stamped = (timestamp & !OFFER_BITS) | bits;
     if bits > timestamp & OFFER_BITS { stamped.wrapping_sub(OFFER_BITS + 1) } else { stamped }
 }
@@ -72,7 +73,7 @@ pub(crate) fn stamp(timestamp: u32, offer: Offer) -> u32 {
 /// What the SYN offered, from the timestamp that its peer echoes.
 pub(crate) fn offer(echo: u32) -> Offer {
     let shift = (echo & 0xf) as u8;
-    Offer { window_scale: (shift != 0xf).then_some(shift), sack: echo & 0x10 != 0 }
+    Offer { window_scale: (shift != 0xf).then_some(shift), sack: echo & 0x10 != 0, ecn: echo & 0x20 != 0 }
 }
 
 #[cfg(test)]
@@ -115,15 +116,15 @@ mod tests {
     #[test]
     fn a_timestamp_carries_what_the_syn_offered() {
         for offered in [
-            Offer { window_scale: None, sack: false },
-            Offer { window_scale: Some(0), sack: true },
-            Offer { window_scale: Some(7), sack: true },
-            Offer { window_scale: Some(14), sack: false },
+            Offer { window_scale: None, sack: false, ecn: false },
+            Offer { window_scale: Some(0), sack: true, ecn: false },
+            Offer { window_scale: Some(7), sack: true, ecn: true },
+            Offer { window_scale: Some(14), sack: false, ecn: true },
         ] {
             for clock in [0x1234_5678u32, 0x1234_5640, 0x1234_567f, 5, 0] {
                 let stamped = stamp(clock, offered);
                 assert_eq!(offer(stamped), offered);
-                assert!(clock.wrapping_sub(stamped) < 32, "{stamped:#x} is the latest one before {clock:#x}");
+                assert!(clock.wrapping_sub(stamped) < 64, "{stamped:#x} is the latest one before {clock:#x}");
             }
         }
     }

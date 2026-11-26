@@ -77,6 +77,18 @@ impl Default for Keepalive {
     }
 }
 
+/// What a connection does about explicit congestion notification (RFC 3168).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ecn {
+    /// Nothing: it neither asks for it nor agrees to it.
+    Off,
+    /// It agrees when the peer that opens the connection asks for it.
+    #[default]
+    Passive,
+    /// It asks for it when it opens the connection, and agrees when the peer asks.
+    On,
+}
+
 /// The options of a connection.
 #[derive(Clone, Debug)]
 pub struct TcpOptions {
@@ -110,6 +122,10 @@ pub struct TcpOptions {
     /// stack opens: the SYN asks the server for a cookie, and once the stack has one for a
     /// server, the SYN waits for the first data the application writes and carries it.
     pub fast_open: bool,
+    /// Explicit congestion notification: routers that are congested mark packets where
+    /// they would drop them, and the connection slows down without losing data. A
+    /// congestion control that does not answer marks keeps the connection from using it.
+    pub ecn: Ecn,
     /// The largest payload of a segment that is sent, when smaller than what the path allows.
     pub max_segment: Option<u16>,
     /// The type of service byte of the packets of the connection.
@@ -132,6 +148,7 @@ impl Default for TcpOptions {
             congestion: Algorithm::default(),
             pacing: true,
             fast_open: false,
+            ecn: Ecn::default(),
             max_segment: None,
             tos: 0,
             hop_limit: None,

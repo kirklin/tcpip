@@ -23,6 +23,13 @@ use crate::time::Instant;
 use crate::wire::protocol;
 use crate::wire::tcp::{self, Flags, Options};
 
+/// The bits of the type of service byte that carry explicit congestion notification.
+pub(crate) const ECN_BITS: u8 = 0b11;
+/// A packet whose sender takes congestion marks: ECT(0) (RFC 3168, section 5).
+const ECN_CAPABLE: u8 = 0b10;
+/// A packet that a congested router has marked.
+pub(crate) const ECN_MARKED: u8 = 0b11;
+
 /// How many pieces the payload of a packet may lie in. A device takes 1,024 pieces in one
 /// write; the header of the packet is one, and xtun puts one of its own in front.
 const MAX_PIECES: usize = 1022;
@@ -133,7 +140,9 @@ impl Marks {
 
     /// The marks of the packets of a connection.
     pub fn of(conn: &Tcb) -> Marks {
-        Marks { port: conn.port, tos: conn.options.tos, hop_limit: conn.options.hop_limit, flow_label: conn.flow_label }
+        // The two lowest bits of the byte are for congestion notification, which is the
+        // connection's to set.
+        Marks { port: conn.port, tos: conn.options.tos & !ECN_BITS, hop_limit: conn.options.hop_limit, flow_label: conn.flow_label }
     }
 
     /// A TCP payload for `tuple.remote` with these marks and nothing in it yet.
@@ -293,14 +302,39 @@ fn transmit(context: &mut Context<'_>, conn: &mut Tcb, path: &Path, mut load: Lo
     if load.fin {
         flags |= Flags::FIN;
     }
+    // Explicit congestion notification (RFC 3168, section 6.1). A SYN asks for it with both
+    // flags, its answer agrees with one. After that, a segment echoes the marks that have
+    // arrived, and the first new data after a reduction of the window says so.
+    let mut slowed = false;
+    if load.syn {
+        if !acks && conn.ecn_request {
+            flags |= Flags::ECE | Flags::CWR;
+        } else if acks && conn.ecn {
+            flags |= Flags::ECE;
+        }
+    } else if conn.ecn {
+        if conn.ecn_echo {
+            flags |= Flags::ECE;
+        }
+        if conn.cwr_pending && load.len > 0 && !load.again {
+            flags |= Flags::CWR;
+            conn.cwr_pending = false;
+            slowed = true;
+        }
+    }
     let window = if load.syn { (conn.rcv.edge - conn.rcv.nxt).min(65_535) as u16 } else { select_window(context, conn) };
     let head = Head { seq: conn.seq(load.start), ack: if acks { conn.ack_number() } else { 0 }, flags, window, options };
     let tuple = conn.tuple;
     let mut egress = Marks::of(conn).egress(&tuple);
+    if conn.ecn && load.len > 0 && !load.again && !load.syn {
+        // New data may be marked by a router in place of being dropped. What goes again
+        // may not, nor may a segment without data (RFC 3168, sections 6.1.4 and 6.1.5).
+        egress.tos |= ECN_CAPABLE;
+    }
     if load.len > mss {
         // More than a packet holds: the device cuts it into packets of the size the
-        // connection sends.
-        let kind = if tuple.remote.is_ipv4() { GsoKind::Tcp4 { ecn: false } } else { GsoKind::Tcp6 { ecn: false } };
+        // connection sends, of which only the first says that the window was reduced.
+        let kind = if tuple.remote.is_ipv4() { GsoKind::Tcp4 { ecn: slowed } } else { GsoKind::Tcp6 { ecn: slowed } };
         egress.gso = Some(Gso { kind, segment_size: conn.snd.mss as u16, header_len: 0 });
     }
     egress.owner = Some(Owner::Connection { flow: conn.flow.clone(), shard: conn.shard, id: conn.id });
@@ -752,6 +786,11 @@ fn timeout(context: &mut Context<'_>, conn: &mut Tcb) {
     if conn.snd.retries == REROUTE_RETRIES {
         // The way that was used may be the reason: the next segment looks for one anew.
         conn.path = None;
+    }
+    if conn.state == State::SynSent {
+        // Something on the way may drop SYNs that ask for congestion notification: the SYN
+        // goes again without asking (RFC 3168, section 6.1.1.1).
+        conn.ecn_request = false;
     }
     if conn.state == State::SynSent && conn.fast_open.take().is_some() {
         // A SYN that tried Fast Open went unanswered. Something on the way may drop such

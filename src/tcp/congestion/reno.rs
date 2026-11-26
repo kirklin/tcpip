@@ -81,7 +81,7 @@ impl Congestion for Reno {
                 self.reduction = None;
                 self.window = sender.in_flight.saturating_add(self.mss);
             }
-            CongestionEvent::Loss => self.reduction = Some(Prr::new(self.threshold, sender)),
+            CongestionEvent::Loss | CongestionEvent::Ecn => self.reduction = Some(Prr::new(self.threshold, sender)),
         }
     }
 
@@ -165,7 +165,7 @@ mod tests {
         assert_eq!((reno.window(), reno.slow_start_threshold()), (1000, 5500));
         ack(&mut reno, 6000);
         assert_eq!(reno.window(), 5500, "slow start ends at the threshold");
-        reno.on_congestion(Instant::ZERO, CongestionEvent::Loss, &sender(1500));
+        reno.on_congestion(Instant::ZERO, CongestionEvent::Ecn, &sender(1500));
         assert_eq!(reno.slow_start_threshold(), 2000, "the threshold is never below two packets");
     }
 

@@ -9,6 +9,8 @@ use crate::time::Instant;
 const C: f64 = 0.4;
 /// What is left of a window that has lost data, in hundredths (RFC 9438, section 4.6).
 const BETA: u64 = 70;
+/// What is left of a window whose data was marked, in hundredths (RFC 8511).
+const BETA_MARKED: u64 = 85;
 /// How many packets a round trip adds to the window Reno is thought to have, until that
 /// window is back where the last reduction began: 3 * (1 - 0.7) / (1 + 0.7) (RFC 9438,
 /// section 4.3).
@@ -298,14 +300,19 @@ impl Congestion for Cubic {
                 self.reduction = None;
                 self.window = sender.in_flight.saturating_add(self.mss);
             }
-            CongestionEvent::Loss => {
+            CongestionEvent::Loss | CongestionEvent::Ecn => {
                 // A window that did not get back to its peak gives way to other flows: the
                 // peak is taken to be lower still (RFC 9438, section 4.7).
                 let window = f64::from(self.window);
                 let short = self.peak.is_some_and(|peak| window < peak);
                 self.peak = Some(if short { window * FAST_CONVERGENCE } else { window });
-                self.threshold = ((flight * BETA / 100) as u32).max(floor);
-                self.reduction = Some(Prr::new(self.threshold, sender));
+                let left = if event == CongestionEvent::Ecn { BETA_MARKED } else { BETA };
+                let reduced = (flight * left / 100) as u32;
+                self.threshold = reduced.max(floor);
+                // A mark takes the window down to one packet if need be, a loss to two (RFC
+                // 9438, figure 5).
+                let target = if event == CongestionEvent::Ecn { reduced.max(self.mss) } else { self.threshold };
+                self.reduction = Some(Prr::new(target, sender));
             }
         }
     }
@@ -523,7 +530,15 @@ mod tests {
     }
 
     #[test]
-    fn a_loss_leaves_no_less_than_two_packets() {
+    fn a_mark_reduces_by_less_than_a_loss_and_down_to_one_packet() {
+        let mut cubic = grown(20_000);
+        cubic.on_congestion(Instant::ZERO, CongestionEvent::Ecn, &sender(20_000));
+        cubic.on_recovered(Instant::ZERO, false);
+        assert_eq!((cubic.window(), cubic.slow_start_threshold()), (17_000, 17_000));
+        // The threshold is never below two packets; a marked window goes on down to one.
+        cubic.on_congestion(Instant::ZERO, CongestionEvent::Ecn, &sender(1100));
+        cubic.on_recovered(Instant::ZERO, false);
+        assert_eq!((cubic.window(), cubic.slow_start_threshold()), (1000, 2000));
         let mut cubic = grown(20_000);
         cubic.on_congestion(Instant::ZERO, CongestionEvent::Loss, &sender(1500));
         cubic.on_recovered(Instant::ZERO, false);

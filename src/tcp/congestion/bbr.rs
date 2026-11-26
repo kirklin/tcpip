@@ -1108,6 +1108,8 @@ impl Congestion for Bbr {
                 self.repair = Some(Repair::Timeout);
                 self.window = u64::from(sender.in_flight) + u64::from(self.mss);
             }
+            // The draft defines no answer to a mark (section 3.7).
+            CongestionEvent::Ecn => {}
         }
     }
 
@@ -1131,6 +1133,12 @@ impl Congestion for Bbr {
 
     fn pacing_rate(&self) -> Option<u64> {
         self.rtt_seen.then_some(self.pacing_rate)
+    }
+
+    /// The draft defines no answer to marks, and says that a connection which asks for
+    /// them has to give one (section 3.7): the connection does not ask.
+    fn answers_marks(&self) -> bool {
+        false
     }
 
     fn name(&self) -> &'static str {
@@ -1247,6 +1255,7 @@ mod tests {
                 span_lost: shape.span_lost,
                 app_limited: shape.app_limited,
                 rtt: Some(shape.rtt),
+                ecn: false,
                 prior_in_flight: shape.in_flight + shape.bytes,
             };
             let sender = Sender { window_limited: shape.window_limited, ..self.sender(shape.in_flight) };
@@ -1737,6 +1746,16 @@ mod tests {
     }
 
     #[test]
+    fn a_mark_changes_nothing() {
+        let mut drive = cruising();
+        drive.congestion(CongestionEvent::Ecn, 50_000);
+        drive.bbr.on_recovered(drive.now, false);
+        drive.ack(ROUND);
+        assert_eq!((drive.bbr.state, drive.bbr.window(), drive.bbr.pacing_rate()), (State::ProbeBwCruise, 150_000, Some(1_237_500)));
+        assert_eq!((drive.bbr.bw_shortterm, drive.bbr.inflight_shortterm, drive.bbr.inflight_longterm), (UNBOUNDED, UNBOUNDED, UNBOUNDED));
+    }
+
+    #[test]
     fn the_largest_value_of_a_window_is_kept() {
         let mut filter = MaxFilter::default();
         assert_eq!(filter.update(10, 0, 2), 10);
@@ -2157,6 +2176,7 @@ mod tests {
                 span_lost: (self.lost - packet.lost) as u32,
                 app_limited: packet.app_limited,
                 rtt: Some(rtt),
+                ecn: false,
                 prior_in_flight: flight,
             };
             let window_limited = self.window_used.is_some_and(|mark| packet.delivered <= mark);

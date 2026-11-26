@@ -81,6 +81,8 @@ pub struct RateSample {
     pub app_limited: bool,
     /// The round-trip time this acknowledgment measured.
     pub rtt: Option<Duration>,
+    /// Whether the acknowledgment echoed a congestion mark.
+    pub ecn: bool,
     /// How many bytes were in flight before this acknowledgment.
     pub prior_in_flight: u32,
 }
@@ -110,6 +112,8 @@ pub enum CongestionEvent {
         /// first timeout stands (RFC 5681, section 3.1).
         repeated: bool,
     },
+    /// The peer echoed a congestion mark.
+    Ecn,
 }
 
 /// A congestion control algorithm. One value controls one connection.
@@ -144,6 +148,12 @@ pub trait Congestion: Send {
     fn slow_start_threshold(&self) -> u32;
     /// How fast to send, in bytes a second, when the algorithm sets the pace itself.
     fn pacing_rate(&self) -> Option<u64>;
+    /// Whether the algorithm slows down when the peer echoes a congestion mark. A connection
+    /// whose algorithm does not, does not ask routers to mark its packets (RFC 3168,
+    /// section 5).
+    fn answers_marks(&self) -> bool {
+        true
+    }
     /// The name of the algorithm.
     fn name(&self) -> &'static str;
 }

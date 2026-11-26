@@ -60,6 +60,8 @@ pub(crate) struct Recovery {
     pub phase: Phase,
     /// The next offset to send when the phase began; the phase ends when it is acknowledged.
     pub high: u64,
+    /// The repair that is under way began with a congestion mark, not with a loss.
+    pub by_mark: bool,
     /// The congestion control was told of congestion when the repair that is under way
     /// began, and is told when it ends. A repair of what went missing for another reason,
     /// such as a handshake whose other end has not seen this end's part of it, goes without.
@@ -121,6 +123,7 @@ impl Recovery {
         Recovery {
             phase: Phase::Open,
             high: 0,
+            by_mark: false,
             reduced: false,
             wait: Wait::Timeout,
             timer_base: Instant::ZERO,
@@ -262,6 +265,7 @@ fn enter_recovery(conn: &mut Tcb, now: Instant, flight: (u64, u64), event: Conge
     let (una, nxt) = (conn.snd.una, conn.snd.nxt);
     let loss = &mut conn.snd.loss;
     loss.phase = Phase::Recovery;
+    loss.by_mark = event == CongestionEvent::Ecn;
     loss.reduced = true;
     loss.high = nxt;
     loss.undo = Some(una);
@@ -269,6 +273,8 @@ fn enter_recovery(conn: &mut Tcb, now: Instant, flight: (u64, u64), event: Conge
     loss.retrans_stamp = None;
     loss.probe_end = None;
     conn.counted.recoveries += 1;
+    // The peer is told that the window came down, so that it stops echoing marks.
+    conn.cwr_pending = conn.ecn;
     let view = conn.view(flight);
     conn.snd.cc.on_congestion(now, event, &view);
 }
@@ -365,8 +371,9 @@ fn in_loss(conn: &mut Tcb, now: Instant, tally: &Tally, advanced: bool, duplicat
 /// What an acknowledgment that is acceptable does to the sending half of a connection: it
 /// takes what it acknowledges and reports out of what is outstanding, measures the round
 /// trip and the rate, finds losses, and tells the congestion control. `ack` is the offset
-/// the segment acknowledges, which may be before what is acknowledged already.
-pub(crate) fn on_ack(context: &mut Context<'_>, conn: &mut Tcb, ack: u64, seg: &Segment, window_changed: bool) {
+/// the segment acknowledges, which may be before what is acknowledged already. `marked` says
+/// that the segment echoes a congestion mark.
+pub(crate) fn on_ack(context: &mut Context<'_>, conn: &mut Tcb, ack: u64, seg: &Segment, window_changed: bool, marked: bool) {
     let now = context.now;
     let mss = u64::from(conn.snd.mss);
     let clamp = |value: u64| value.min(u64::from(u32::MAX)) as u32;
@@ -510,8 +517,13 @@ pub(crate) fn on_ack(context: &mut Context<'_>, conn: &mut Tcb, ack: u64, seg: &
             in_loss(conn, now, &tally, advanced, duplicate, echo);
         }
         Phase::Recovery if advanced => {
-            if una >= conn.snd.loss.high {
+            // A reduction for a mark lasts until something that was sent after it is
+            // acknowledged: by then the peer has heard of it and echoes the mark no more.
+            let done = if conn.snd.loss.by_mark { una > conn.snd.loss.high } else { una >= conn.snd.loss.high };
+            if done {
                 finish(conn, now, echo);
+            } else if conn.snd.loss.by_mark {
+                // Nothing is lost: the acknowledgments move on through what was sent.
             } else if answers_original(conn, echo) {
                 // The hole was filled by data that was late, as the timestamp shows. While
                 // copies are on their way nothing more counts as lost; once none is, the
@@ -542,21 +554,36 @@ pub(crate) fn on_ack(context: &mut Context<'_>, conn: &mut Tcb, ack: u64, seg: &
         if !hold_marking {
             detect(conn, now, reports.duplicate.is_some(), &mut dropped);
         }
-    } else if matches!(conn.snd.loss.phase, Phase::Open | Phase::Disorder) && conn.snd.dupacks >= DUP_THRESH && conn.snd.records.lost == 0 {
+    } else if (matches!(conn.snd.loss.phase, Phase::Open | Phase::Disorder) || (conn.snd.loss.phase == Phase::Recovery && conn.snd.loss.by_mark))
+        && conn.snd.dupacks >= DUP_THRESH
+        && conn.snd.records.lost == 0
+    {
         // The first packet that is outstanding.
         conn.snd.records.lose_first(mss, &mut dropped);
     }
     report_lost(conn, now, &mut dropped, flight);
+    if conn.snd.records.lost > 0 {
+        // A loss while the window comes down for a mark: the same reduction covers it, and
+        // from here on it is a loss that is repaired.
+        conn.snd.loss.by_mark = false;
+    }
     if matches!(conn.snd.loss.phase, Phase::Open | Phase::Disorder) {
         if conn.snd.records.lost > 0 {
             enter_recovery(conn, now, flight, CongestionEvent::Loss);
+        } else if marked && conn.snd.nxt > conn.snd.una {
+            // A router has marked a packet where it might have dropped it: the window comes
+            // down as for a loss, once for everything that is on its way (RFC 3168, section
+            // 6.1.2).
+            enter_recovery(conn, now, flight, CongestionEvent::Ecn);
         } else {
-            if probe_repaired {
-                // One reduction, for the loss the probe has repaired; there is nothing left
-                // to repair.
+            if probe_repaired || marked {
+                // One reduction, for the loss the probe has repaired or for the mark on
+                // the last of what was sent; there is nothing left to repair.
+                let event = if marked { CongestionEvent::Ecn } else { CongestionEvent::Loss };
                 let view = conn.view(flight);
-                conn.snd.cc.on_congestion(now, CongestionEvent::Loss, &view);
+                conn.snd.cc.on_congestion(now, event, &view);
                 conn.snd.cc.on_recovered(now, false);
+                conn.cwr_pending = conn.ecn;
             }
             let disorder = conn.snd.records.sacked > 0 || conn.snd.loss.reno_sacked > 0;
             conn.snd.loss.phase = if disorder { Phase::Disorder } else { Phase::Open };
@@ -572,6 +599,7 @@ pub(crate) fn on_ack(context: &mut Context<'_>, conn: &mut Tcb, ack: u64, seg: &
         lost: clamp(conn.snd.rate.lost - prior_lost),
         packets,
         rtt,
+        ecn: marked,
         prior_in_flight: clamp(prior_in_flight),
         ..RateSample::default()
     };
@@ -656,6 +684,7 @@ pub(crate) fn on_timeout(context: &mut Context<'_>, conn: &mut Tcb, first: bool)
         loss.undo_retrans = None;
         loss.retrans_stamp = None;
         loss.reduced = true;
+        conn.cwr_pending = conn.ecn;
     }
     let view = conn.view(flight);
     conn.snd.cc.on_congestion(now, CongestionEvent::Timeout { repeated: !first }, &view);
@@ -681,6 +710,7 @@ fn resend_without_reduction(conn: &mut Tcb) {
     loss.frto = false;
     loss.frto_new = false;
     loss.hold_lost = false;
+    loss.by_mark = false;
     loss.probe_end = None;
     // Nothing was reduced for this, so there is nothing to take back either.
     loss.undo = None;

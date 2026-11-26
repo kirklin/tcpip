@@ -271,6 +271,15 @@ pub(crate) struct Tcb {
     /// What the SYN of a connection that came in said, until the application has looked at
     /// it: its options, and the interface it arrived on.
     pub peer_syn: Option<Box<(tcp::Options, u32)>>,
+    /// The SYN of this end asks for explicit congestion notification.
+    pub ecn_request: bool,
+    /// Both ends have agreed on explicit congestion notification (RFC 3168).
+    pub ecn: bool,
+    /// A packet with a congestion mark has arrived: the peer is told with every
+    /// acknowledgment until it says that it has slowed down.
+    pub ecn_echo: bool,
+    /// The window was reduced: the next new data tells the peer so.
+    pub cwr_pending: bool,
     /// The SYN of the peer brought a Fast Open cookie of this stack: the application reads
     /// and writes before the handshake is done.
     pub early: bool,
@@ -405,6 +414,10 @@ impl Tcb {
             detached: false,
             listener: None,
             peer_syn: None,
+            ecn_request: false,
+            ecn: false,
+            ecn_echo: false,
+            cwr_pending: false,
             early: false,
             cookie_to_give: None,
             fast_open: None,
@@ -584,6 +597,12 @@ impl Tcb {
     /// Whether the application may still write.
     pub fn can_send(&self) -> bool {
         (matches!(self.state, State::Established | State::CloseWait) || self.opens_fast()) && self.snd.fin.is_none()
+    }
+
+    /// Whether the connection agrees to explicit congestion notification when a peer asks
+    /// for it, and may ask for it itself.
+    pub fn takes_ecn(&self) -> bool {
+        self.options.ecn != super::Ecn::Off && self.snd.cc.answers_marks()
     }
 
     /// Whether the connection takes the application's data before its handshake is done:

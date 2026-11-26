@@ -370,6 +370,7 @@ fn open(context: &mut Context<'_>, shard: &mut Shard, index: usize, segment: Seg
     conn.peer_syn = Some(Box::new((segment.options, segment.interface)));
     conn.rcv.irs = segment.seq;
     negotiate(context, &mut conn, &segment.options);
+    conn.ecn = asks_for_ecn(flags) && conn.takes_ecn();
     // The window of a SYN is not scaled.
     conn.snd.wnd = u64::from(segment.window);
     conn.snd.max_wnd = conn.snd.wnd;
@@ -407,6 +408,12 @@ fn open(context: &mut Context<'_>, shard: &mut Shard, index: usize, segment: Seg
     Some(id)
 }
 
+/// Whether a SYN asks for explicit congestion notification: with both of its flags (RFC
+/// 3168, section 6.1.1).
+fn asks_for_ecn(flags: Flags) -> bool {
+    flags.contains(Flags::ECE) && flags.contains(Flags::CWR)
+}
+
 /// Answers a SYN that the listener has no room to remember with a SYN-ACK that carries a
 /// cookie (RFC 4987, section 3.6). Nothing is kept of the handshake.
 fn offer_cookie(context: &mut Context<'_>, listener: &Listener, segment: &Segment, path: ip::Path) {
@@ -423,9 +430,12 @@ fn offer_cookie(context: &mut Context<'_>, listener: &Listener, segment: &Segmen
     conn.path = Some((path, context.config.version));
     conn.rcv.irs = segment.seq;
     negotiate(context, &mut conn, &segment.options);
+    // Without a timestamp nothing remembers that the two ends agreed on congestion
+    // notification: they do not.
+    conn.ecn = asks_for_ecn(segment.flags) && conn.takes_ecn() && conn.ts.is_some();
     if conn.ts.is_some() {
         // The timestamp of the answer carries what the SYN offered besides.
-        let offer = cookie::Offer { window_scale: segment.options.window_scale, sack: segment.options.sack_permitted };
+        let offer = cookie::Offer { window_scale: segment.options.window_scale, sack: segment.options.sack_permitted, ecn: conn.ecn };
         let clock = now.as_millis() as u32;
         let stamped = cookie::stamp(clock.wrapping_add(timestamp_offset(keys, &tuple)), offer);
         conn.ts_offset = stamped.wrapping_sub(clock);
@@ -470,6 +480,7 @@ fn from_cookie(context: &mut Context<'_>, shard: &mut Shard, index: usize, segme
     conn.listener = Some(listener);
     conn.rcv.irs = segment.seq.wrapping_sub(1);
     negotiate(context, &mut conn, &syn);
+    conn.ecn = offer.is_some_and(|offer| offer.ecn) && conn.takes_ecn();
     // The answer to the SYN went out when the cookie was made. When, nobody knows: it
     // counts as sent more than once, so that no round trip is measured by it.
     conn.snd.nxt = 1;

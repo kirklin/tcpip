@@ -181,10 +181,11 @@ impl Peer {
     }
 
     /// Takes a connection that the stack opens: its SYN, the peer's answer, the stack's
-    /// acknowledgment. Returns the stack's SYN.
+    /// acknowledgment. Returns the stack's SYN. A SYN may ask for ECN with ECE and CWR (RFC
+    /// 3168, section 6.1.1); the peer's answer does not take it up.
     pub fn take<W: Wire + ?Sized>(&mut self, script: &mut W) -> Segment {
         let syn = self.expect(script);
-        assert_eq!(syn.flags, Flags::SYN, "the stack sends a SYN");
+        assert_eq!(syn.flags.without(Flags::ECE | Flags::CWR), Flags::SYN, "the stack sends a SYN");
         self.send(script, Flags::SYN | Flags::ACK, b"");
         let ack = self.expect(script);
         assert_eq!((ack.flags, ack.ack), (Flags::ACK, self.seq), "the stack acknowledges the answer");

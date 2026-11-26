@@ -114,13 +114,16 @@ fn syn_sent(context: &mut Context<'_>, conn: &mut Tcb, seg: Segment) {
     }
     conn.rcv.irs = seg.seq;
     negotiate(context, conn, &seg.options);
+    // The peer agrees to congestion notification with one of the two flags that asked for
+    // it (RFC 3168, section 6.1.1).
+    conn.ecn = conn.ecn_request && flags.contains(Flags::ECE) && !flags.contains(Flags::CWR);
     // The window of a SYN is not scaled.
     conn.snd.wnd = u64::from(seg.window);
     conn.snd.max_wnd = conn.snd.wnd;
     conn.snd.wl1 = 0;
     conn.snd.wl2 = conn.snd.una;
     if let Some(acked) = acked {
-        recovery::on_ack(context, conn, acked, &seg, false);
+        recovery::on_ack(context, conn, acked, &seg, false, false);
         conn.snd.wl2 = conn.snd.una;
         fast_opened(context, conn, &seg);
         if conn.counted.timeouts > 0 {
@@ -336,7 +339,7 @@ fn synchronized(context: &mut Context<'_>, conn: &mut Tcb, mut seg: Segment) {
             conn.snd.max_wnd = conn.snd.max_wnd.max(conn.snd.wnd);
             conn.snd.wl1 = start.max(0) as u64;
             conn.snd.wl2 = ack as u64;
-            recovery::on_ack(context, conn, ack as u64, &seg, false);
+            recovery::on_ack(context, conn, ack as u64, &seg, false, false);
             established(context, conn);
         } else {
             output::refuse(context, &seg);
@@ -369,7 +372,7 @@ fn synchronized(context: &mut Context<'_>, conn: &mut Tcb, mut seg: Segment) {
                 conn.snd.probes = 0;
             }
         }
-        recovery::on_ack(context, conn, ack, &seg, window_changed);
+        recovery::on_ack(context, conn, ack, &seg, window_changed, conn.ecn && flags.contains(Flags::ECE));
     }
 
     // The timestamp to echo: that of the segment that holds the last byte acknowledged
@@ -449,6 +452,18 @@ fn text(context: &mut Context<'_>, conn: &mut Tcb, start: i64, seg: Segment) {
                     output::reset(context, conn);
                     conn.fail(context, Error::Closed);
                     return;
+                }
+                if conn.ecn {
+                    // The peer says that it has slowed down: the marks seen so far are
+                    // answered. A mark on this very segment starts the echo anew, and is
+                    // told at once (RFC 3168, section 6.1.3).
+                    if seg.flags.contains(Flags::CWR) {
+                        conn.ecn_echo = false;
+                    }
+                    if seg.tos & output::ECN_BITS == output::ECN_MARKED {
+                        conn.ecn_echo = true;
+                        conn.ack.needed = true;
+                    }
                 }
                 let mut payload = seg.payload;
                 conn.rcv.make_room(&context.inner.memory, &context.inner.pool, &mut payload);

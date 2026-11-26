@@ -17,7 +17,7 @@ use crate::tcp::conn::{Tcb, flow_label, initial_sequence, timestamp_offset};
 use crate::tcp::listen::{ListenOptions, Listener, Local};
 use crate::tcp::output::Marks;
 use crate::tcp::shard::ConnId;
-use crate::tcp::{Info, Keepalive, State, TcpOptions, Tuple, fastopen, output};
+use crate::tcp::{Ecn, Info, Keepalive, State, TcpOptions, Tuple, fastopen, output};
 use crate::wire::tcp::{Flags, Options};
 
 /// Stores `waker` in `slot` unless the one that is there wakes the same task.
@@ -684,6 +684,7 @@ fn open(stack: &Stack, local: Option<SocketAddr>, peer: SocketAddr, options: Tcp
         conn.owned = true;
         conn.fast_open = fast_open;
         conn.syn_deferred = matches!(fast_open, Some(fastopen::Client::Cookie { .. }));
+        conn.ecn_request = conn.options.ecn == Ecn::On && conn.takes_ecn();
         let id = shard.insert(index as u32, conn);
         let conn = shard.take(id).expect("the connection was just put in");
         shard.settle(context, conn);
