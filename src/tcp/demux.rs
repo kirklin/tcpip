@@ -15,7 +15,7 @@ use super::recv::Chunks;
 use super::send::Stamp;
 use super::seq::before;
 use super::shard::{ConnId, Shard, Timer};
-use super::{Handshake, State, Tuple, cookie, output};
+use super::{Handshake, State, Tuple, cookie, fastopen, output};
 use crate::buffer::{Chunk, Packer, Pool};
 use crate::error::Error;
 use crate::ip::{self, Context, Local, Origin, Packet};
@@ -373,11 +373,29 @@ fn open(context: &mut Context<'_>, shard: &mut Shard, index: usize, segment: Seg
     // The window of a SYN is not scaled.
     conn.snd.wnd = u64::from(segment.window);
     conn.snd.max_wnd = conn.snd.wnd;
-    if !asks {
+    if !asks
+        && listener.options.connection.fast_open
+        && let Some(brought) = segment.options.fast_open
+    {
+        // Fast Open (RFC 7413, section 4.1.2). A SYN that brings the cookie of its address
+        // comes from where it says: its data is taken, and the application gets the
+        // connection now. Any other gets a cookie for the next time.
+        let cookie = fastopen::cookie(keys, tuple.remote.ip());
+        if brought == cookie {
+            conn.early = true;
+            let taken = conn.rcv.insert(&context.inner.memory, 1, segment.payload);
+            conn.counted.bytes_received += taken.advanced;
+        } else {
+            conn.cookie_to_give = Some(cookie);
+        }
+    }
+    if !asks && !conn.early {
         conn.listener = Some(listener);
         return Some(shard.insert(index as u32, conn));
     }
-    conn.timers.close = Some(context.now + DECISION);
+    if asks {
+        conn.timers.close = Some(context.now + DECISION);
+    }
     let id = shard.insert(index as u32, conn);
     if !listener.ready(index as u32, id, &mut context.wakers)
         && let Some(mut conn) = shard.take(id)

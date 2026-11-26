@@ -17,7 +17,7 @@ use crate::tcp::conn::{Tcb, flow_label, initial_sequence, timestamp_offset};
 use crate::tcp::listen::{ListenOptions, Listener, Local};
 use crate::tcp::output::Marks;
 use crate::tcp::shard::ConnId;
-use crate::tcp::{Info, Keepalive, State, TcpOptions, Tuple, output};
+use crate::tcp::{Info, Keepalive, State, TcpOptions, Tuple, fastopen, output};
 use crate::wire::tcp::{Flags, Options};
 
 /// Stores `waker` in `slot` unless the one that is there wakes the same task.
@@ -252,6 +252,8 @@ impl TcpStream {
         let waker = cx.waker();
         let state = self.with(|_, conn| {
             let state = match conn.state {
+                // With Fast Open the application has the stream before the handshake is done.
+                State::SynSent | State::SynReceived if conn.opens_fast() => Some(Ok(())),
                 State::Pending | State::SynSent | State::SynReceived => {
                     park(&mut conn.write_waker, waker);
                     None
@@ -299,7 +301,8 @@ impl TcpStream {
             if let Some(waker) = waker {
                 park(&mut conn.read_waker, waker);
             }
-            (Ok(None), false)
+            // An application that reads before it writes has nothing to send with its SYN.
+            (Ok(None), std::mem::take(&mut conn.syn_deferred))
         })?
     }
 
@@ -509,6 +512,9 @@ fn finish(conn: &mut Tcb) -> bool {
     match conn.state {
         State::Established => conn.state = State::FinWait1,
         State::CloseWait => conn.state = State::LastAck,
+        // With Fast Open the application may be done before the handshake is: the FIN waits
+        // for it.
+        State::SynSent | State::SynReceived if conn.opens_fast() => conn.syn_deferred = false,
         _ => return false,
     }
     conn.snd.fin = Some(conn.snd.queue.end());
@@ -657,7 +663,11 @@ fn open(stack: &Stack, local: Option<SocketAddr>, peer: SocketAddr, options: Tcp
     if inner.connections.load(Ordering::Relaxed) >= inner.limits.connections {
         return Err(Error::LimitReached);
     }
+    let now = context.now;
     let keys = &inner.keys;
+    // What the SYN does about Fast Open: with a cookie of the server at hand it waits for
+    // the application's first data.
+    let fast_open = if options.fast_open { inner.fast_open.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan(peer.ip(), now) } else { None };
     // Puts a connection from `port` in its shard, unless the two ends are taken.
     let place = |context: &mut Context<'_>, port: u16| -> Option<(u32, ConnId)> {
         let tuple = Tuple { local: SocketAddr::new(path.src, port), remote: peer };
@@ -672,6 +682,8 @@ fn open(stack: &Stack, local: Option<SocketAddr>, peer: SocketAddr, options: Tcp
         conn.flow_label = flow_label(keys, &tuple);
         conn.path = Some((path.clone(), config.version));
         conn.owned = true;
+        conn.fast_open = fast_open;
+        conn.syn_deferred = matches!(fast_open, Some(fastopen::Client::Cookie { .. }));
         let id = shard.insert(index as u32, conn);
         let conn = shard.take(id).expect("the connection was just put in");
         shard.settle(context, conn);

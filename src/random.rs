@@ -66,6 +66,7 @@ enum Stream {
     FlowLabel = 6,
     Fragment = 7,
     Cookie = 8,
+    FastOpen = 9,
 }
 
 /// The keys of a stack.
@@ -87,6 +88,8 @@ pub struct Keys {
     pub fragment: Key,
     /// SYN cookies; the key of a period derives from it.
     pub cookie: Key,
+    /// Fast Open cookies.
+    pub fast_open: Key,
 }
 
 fn generator(seed: [u8; 32], stream: Stream) -> ChaCha20Rng {
@@ -113,6 +116,7 @@ impl Keys {
             flow_label: key(seed, Stream::FlowLabel),
             fragment: key(seed, Stream::Fragment),
             cookie: key(seed, Stream::Cookie),
+            fast_open: key(seed, Stream::FastOpen),
         }
     }
 }
@@ -185,7 +189,10 @@ mod tests {
     #[test]
     fn every_use_of_a_seed_has_a_key_of_its_own() {
         let keys = Keys::new([1; 32]);
-        let all = [keys.tables, keys.sequence, keys.timestamp, keys.port_offset, keys.port_step, keys.flow_label, keys.fragment, keys.cookie];
+        let all = [
+            keys.tables, keys.sequence, keys.timestamp, keys.port_offset, keys.port_step, keys.flow_label, keys.fragment, keys.cookie,
+            keys.fast_open,
+        ];
         let hashes: HashSet<u64> = all.iter().map(|key| key.hash(b"the same bytes")).collect();
         assert_eq!(hashes.len(), all.len());
         assert_ne!(keys.cookie.derive(1).hash(b"x"), keys.cookie.derive(2).hash(b"x"));

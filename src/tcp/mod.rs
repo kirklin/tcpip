@@ -4,6 +4,7 @@ pub mod congestion;
 pub(crate) mod conn;
 pub(crate) mod cookie;
 pub(crate) mod demux;
+pub(crate) mod fastopen;
 pub(crate) mod input;
 pub(crate) mod listen;
 pub(crate) mod output;
@@ -103,6 +104,12 @@ pub struct TcpOptions {
     /// Spreads what is sent over time, at the rate the congestion control asks for or the
     /// one that follows from its window and the round-trip time.
     pub pacing: bool,
+    /// TCP Fast Open (RFC 7413). On the connections of a listener: a SYN that brings a
+    /// cookie the stack gave its sender before is taken with its data, and the application
+    /// gets the connection and the data before the handshake is done. On a connection the
+    /// stack opens: the SYN asks the server for a cookie, and once the stack has one for a
+    /// server, the SYN waits for the first data the application writes and carries it.
+    pub fast_open: bool,
     /// The largest payload of a segment that is sent, when smaller than what the path allows.
     pub max_segment: Option<u16>,
     /// The type of service byte of the packets of the connection.
@@ -124,6 +131,7 @@ impl Default for TcpOptions {
             receive_buffer: (128 << 10, 6 << 20),
             congestion: Algorithm::default(),
             pacing: true,
+            fast_open: false,
             max_segment: None,
             tos: 0,
             hop_limit: None,

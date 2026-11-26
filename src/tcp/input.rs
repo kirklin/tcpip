@@ -6,7 +6,7 @@ use super::congestion::CongestionEvent;
 use super::conn::{CHALLENGE_INTERVAL, DEFAULT_MSS_V4, DEFAULT_MSS_V6, DELAYED_ACK, LINGER, MIN_MSS, QUICK_ACKS, Tcb, Timestamps};
 use super::recv::{Chunks, Taken};
 use super::seq::{before, widen};
-use super::{State, Tuple, output, recovery};
+use super::{State, Tuple, fastopen, output, recovery};
 use crate::error::Error;
 use crate::ip::{Context, Local};
 use crate::stats::DropReason;
@@ -122,6 +122,7 @@ fn syn_sent(context: &mut Context<'_>, conn: &mut Tcb, seg: Segment) {
     if let Some(acked) = acked {
         recovery::on_ack(context, conn, acked, &seg, false);
         conn.snd.wl2 = conn.snd.una;
+        fast_opened(context, conn, &seg);
         if conn.counted.timeouts > 0 {
             // A connection whose SYN was lost starts with a window of one packet (RFC 5681,
             // section 3.1).
@@ -140,9 +141,32 @@ fn syn_sent(context: &mut Context<'_>, conn: &mut Tcb, seg: Segment) {
     }
 }
 
+/// What the answer to a SYN says about Fast Open (RFC 7413, section 4.1.3): a cookie to keep
+/// for the next connection to this server, and whether the data that went with the SYN was
+/// taken.
+fn fast_opened(context: &mut Context<'_>, conn: &mut Tcb, seg: &Segment) {
+    let Some(tried) = conn.fast_open.take() else { return };
+    let peer = conn.tuple.remote.ip();
+    let mut cache = context.inner.fast_open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if conn.snd.una < conn.snd.nxt {
+        // The server took the SYN and not its data: it does not know the cookie any more.
+        // The data goes again at once.
+        if matches!(tried, fastopen::Client::Cookie { .. }) {
+            cache.refused(peer);
+        }
+        recovery::send_again(conn, context.now);
+    }
+    if let Some(cookie) = seg.options.fast_open.filter(|cookie| !cookie.is_request()) {
+        let default = if peer.is_ipv4() { DEFAULT_MSS_V4 } else { DEFAULT_MSS_V6 };
+        cache.learned(peer, cookie, seg.options.mss.map_or(default as u16, |mss| mss.max(MIN_MSS as u16)), context.now);
+    }
+}
+
 /// The handshake is done.
 fn established(context: &mut Context<'_>, conn: &mut Tcb) {
-    conn.state = State::Established;
+    // An application that finished sending before the handshake was done has its FIN
+    // waiting.
+    conn.state = if conn.snd.fin.is_some() { State::FinWait1 } else { State::Established };
     conn.snd.backoff = 0;
     conn.snd.retries = 0;
     if let Some(listener) = conn.listener.take()

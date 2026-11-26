@@ -14,7 +14,7 @@ use super::input::Segment;
 use super::recovery::{self, Wait};
 use super::rtt::MAX_RTO;
 use super::seq::narrow;
-use super::{State, Tuple};
+use super::{State, Tuple, fastopen};
 use crate::error::Error;
 use crate::ip::{self, Context, Egress, Path};
 use crate::port::Owner;
@@ -231,11 +231,17 @@ fn transmit(context: &mut Context<'_>, conn: &mut Tcb, path: &Path, mut load: Lo
             options.window_scale = (conn.snd.wscale > 0 || conn.rcv.wscale > 0).then_some(conn.rcv.wscale);
             options.sack_permitted = conn.sack;
             options.timestamp = conn.ts.map(|ts| (conn.timestamp(now), ts.recent));
+            options.fast_open = conn.cookie_to_give;
         } else {
             options.window_scale = Some(conn.rcv.wscale);
             options.sack_permitted = true;
             options.timestamp = Some((conn.timestamp(now), 0));
+            options.fast_open = conn.fast_open.map(|fast_open| match fast_open {
+                fastopen::Client::Request => tcp::Cookie::REQUEST,
+                fastopen::Client::Cookie { cookie, .. } => cookie,
+            });
         }
+        conn.syn_deferred = false;
     } else if let Some(ts) = conn.ts {
         options.timestamp = Some((conn.timestamp(now), ts.recent));
     }
@@ -419,9 +425,20 @@ fn shorten(load: &mut Load, most: u64, mss: u64) {
 fn next_new(conn: &mut Tcb, urgency: Urgency, most: u64) -> (Option<Load>, bool) {
     match conn.state {
         State::SynSent | State::SynReceived if conn.snd.nxt == 0 => {
-            return (Some(Load { start: 0, len: 0, syn: true, fin: false, again: false }), false);
+            // The SYN. One that brings the server its Fast Open cookie waits for the data
+            // that goes with it, and carries as much of it as fits next to its options.
+            let mut len = 0;
+            if let (State::SynSent, Some(fastopen::Client::Cookie { mss, .. })) = (conn.state, conn.fast_open) {
+                if conn.syn_deferred && conn.snd.queue.len() == 0 {
+                    return (None, false);
+                }
+                len = conn.snd.queue.len().min(u64::from(mss.min(conn.snd.mss as u16)).saturating_sub(tcp::MAX_OPTIONS_LEN as u64));
+            }
+            return (Some(Load { start: 0, len, syn: true, fin: false, again: false }), false);
         }
-        // Nothing but the SYN goes out before the handshake is done.
+        // Nothing but the SYN goes out before the handshake is done, unless the peer has
+        // shown with its cookie that it is who it says.
+        State::SynReceived if conn.early => {}
         State::SynSent | State::SynReceived => return (None, false),
         State::Established | State::CloseWait | State::FinWait1 | State::Closing | State::LastAck => {}
         _ => return (None, false),
@@ -565,6 +582,14 @@ pub(crate) fn run(context: &mut Context<'_>, conn: &mut Tcb) {
                     break;
                 }
                 let (syn, fin) = (start == 0, conn.snd.fin.is_some_and(|fin| fin < end && fin >= start));
+                if !syn && !conn.is_synchronized() && !conn.early {
+                    // Data that went with a SYN waits for the handshake before it goes again.
+                    break;
+                }
+                // A SYN goes again by itself: whatever went with it follows the handshake
+                // (RFC 7413, section 4.1.3).
+                let end = if syn { 1 } else { end };
+                let fin = fin && !syn;
                 let data_end = end - u64::from(fin);
                 let data_start = start + u64::from(syn);
                 // As many whole packets as the window has room for, one at the least.
@@ -727,6 +752,12 @@ fn timeout(context: &mut Context<'_>, conn: &mut Tcb) {
     if conn.snd.retries == REROUTE_RETRIES {
         // The way that was used may be the reason: the next segment looks for one anew.
         conn.path = None;
+    }
+    if conn.state == State::SynSent && conn.fast_open.take().is_some() {
+        // A SYN that tried Fast Open went unanswered. Something on the way may drop such
+        // SYNs: this one goes again without, and the server is left alone for a while.
+        let mut cache = context.inner.fast_open.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.unanswered(conn.tuple.remote.ip(), now);
     }
     // A timeout on data that a timeout has sent again already says nothing new about the
     // path: the threshold stays where the first one put it (RFC 5681, section 3.1).

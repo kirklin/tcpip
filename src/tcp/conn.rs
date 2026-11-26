@@ -15,7 +15,7 @@ use super::rtt::Rtt;
 use super::send::{Records, SendQueue};
 use super::seq::narrow;
 use super::shard::ConnId;
-use super::{Info, State, TcpOptions, Tuple};
+use super::{Info, State, TcpOptions, Tuple, fastopen};
 use crate::error::Error;
 use crate::ip::{Context, Path};
 use crate::random::Keys;
@@ -271,6 +271,15 @@ pub(crate) struct Tcb {
     /// What the SYN of a connection that came in said, until the application has looked at
     /// it: its options, and the interface it arrived on.
     pub peer_syn: Option<Box<(tcp::Options, u32)>>,
+    /// The SYN of the peer brought a Fast Open cookie of this stack: the application reads
+    /// and writes before the handshake is done.
+    pub early: bool,
+    /// The Fast Open cookie that the answer to the peer's SYN gives it.
+    pub cookie_to_give: Option<tcp::Cookie>,
+    /// What the SYN of this end does about Fast Open.
+    pub fast_open: Option<fastopen::Client>,
+    /// The SYN waits for the application to write the data that goes with it.
+    pub syn_deferred: bool,
     /// When the last challenge acknowledgment was sent.
     pub challenged: Option<Instant>,
     /// When a segment last arrived.
@@ -396,6 +405,10 @@ impl Tcb {
             detached: false,
             listener: None,
             peer_syn: None,
+            early: false,
+            cookie_to_give: None,
+            fast_open: None,
+            syn_deferred: false,
             challenged: None,
             last_received: now,
             peer_tos: 0,
@@ -570,7 +583,17 @@ impl Tcb {
 
     /// Whether the application may still write.
     pub fn can_send(&self) -> bool {
-        matches!(self.state, State::Established | State::CloseWait) && self.snd.fin.is_none()
+        (matches!(self.state, State::Established | State::CloseWait) || self.opens_fast()) && self.snd.fin.is_none()
+    }
+
+    /// Whether the connection takes the application's data before its handshake is done:
+    /// one whose peer brought a Fast Open cookie, or one that brings the peer's.
+    pub fn opens_fast(&self) -> bool {
+        match self.state {
+            State::SynReceived => self.early,
+            State::SynSent => matches!(self.fast_open, Some(fastopen::Client::Cookie { .. })),
+            _ => false,
+        }
     }
 
     /// How many bytes of the send buffer are free.
