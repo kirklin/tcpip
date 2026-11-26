@@ -432,6 +432,8 @@ fn classify(config: &Config, iface: &Iface, dst: IpAddr) -> Option<Local> {
         IpAddr::V4(v4) if config.is_broadcast(v4) => return Some(Local::Broadcast),
         IpAddr::V4(v4) if v4 == wire::igmp::ALL_HOSTS => return Some(Local::Multicast),
         IpAddr::V6(v6) if v6 == wire::mld::ALL_NODES || iface.solicited(v6) => return Some(Local::Multicast),
+        // An interface that advertises itself as a router listens where routers are asked.
+        IpAddr::V6(v6) if v6 == wire::mld::ALL_ROUTERS && iface.advertise.is_some() => return Some(Local::Multicast),
         group if group.is_multicast() && iface.groups.contains(&group) => return Some(Local::Multicast),
         _ => {}
     }
@@ -479,14 +481,22 @@ impl Path {
         Path { interface, next_hop, src, neighbor: OnceLock::new() }
     }
 
-    /// The largest packet the interface carries along this path.
+    /// The largest packet the interface carries along this path: for IPv6 what the routers on
+    /// the link have advertised, where they have.
     pub fn mtu(&self) -> usize {
-        self.interface.mtu
+        match (self.src, self.interface.mtu6) {
+            (IpAddr::V6(_), Some(mtu)) => mtu.min(self.interface.mtu),
+            _ => self.interface.mtu,
+        }
     }
 
-    /// How many hops a packet on this path may travel when its sender names no number.
+    /// How many hops a packet on this path may travel when its sender names no number: for
+    /// IPv6 what the routers on the link have advertised, where they have.
     pub fn hop_limit(&self) -> u8 {
-        64
+        match (self.src, self.interface.hop_limit6) {
+            (IpAddr::V6(_), Some(hops)) => hops,
+            _ => 64,
+        }
     }
 
     /// Looks up what an Ethernet interface knows of the next hop, for whoever keeps the path
@@ -522,18 +532,19 @@ fn scope(addr: IpAddr) -> u8 {
 
 /// The address of `iface`, or failing that of any interface, that packets to `dst` come from
 /// (RFC 6724, section 5): the destination itself if it is one of them, then one of the
-/// smallest scope that reaches the destination, then the one that shares the most leading
-/// bits with the destination.
+/// smallest scope that reaches the destination, then one that is still used for new
+/// connections, then one that is made to change after a while, then the one that shares the
+/// most leading bits with the destination.
 pub(crate) fn select_source(config: &Config, iface: &Iface, dst: IpAddr) -> Option<IpAddr> {
     let wanted = scope(dst);
-    let rank = |addr: IpAddr| {
+    let rank = |iface: &Iface, addr: IpAddr| {
         let own = scope(addr);
         // Scopes that reach the destination come first, the smallest of them first of all;
         // then those that fall short, the largest first.
         let reach = if own >= wanted { (1, u8::MAX - own) } else { (0, own) };
-        (addr == dst, reach, common_bits(addr, dst))
+        (addr == dst, reach, !iface.deprecated.contains(&addr), iface.temporary.contains(&addr), common_bits(addr, dst))
     };
-    let of = |iface: &Iface| iface.addresses.iter().map(|prefix| prefix.addr()).filter(|addr| addr.is_ipv4() == dst.is_ipv4()).map(|addr| (rank(addr), addr)).max_by_key(|(rank, _)| *rank);
+    let of = |iface: &Iface| iface.addresses.iter().map(|prefix| prefix.addr()).filter(|addr| addr.is_ipv4() == dst.is_ipv4()).map(|addr| (rank(iface, addr), addr)).max_by_key(|(rank, _)| *rank);
     let best = of(iface).or_else(|| config.interfaces.iter().flatten().filter(|other| !other.is_loopback()).filter_map(|other| of(other)).max_by_key(|(rank, _)| *rank));
     best.map(|(_, addr)| addr)
 }

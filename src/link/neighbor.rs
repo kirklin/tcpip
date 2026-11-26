@@ -71,6 +71,8 @@ struct State {
     /// When the entry has something to do next.
     due: Option<Instant>,
     parked: VecDeque<Parked>,
+    /// Whether the neighbor says it is a router (RFC 4861, section 7.2.5).
+    router: bool,
 }
 
 /// What an interface knows about one neighbor.
@@ -109,7 +111,7 @@ impl Neighbor {
             confirmed: AtomicU64::new(0),
             used: AtomicU64::new(now.as_nanos()),
             gone: AtomicBool::new(false),
-            state: Mutex::new(State { phase: Phase::Idle, solicits: 0, due: None, parked: VecDeque::new() }),
+            state: Mutex::new(State { phase: Phase::Idle, solicits: 0, due: None, parked: VecDeque::new(), router: false }),
         }
     }
 
@@ -493,7 +495,7 @@ pub(crate) fn ndp_input(context: &mut Context<'_>, packet: &Packet<'_>, message:
             let link_dst = if src.is_unspecified() { None } else { packet.link_src };
             send_ndp(context, iface, *target, to, link_dst, &advert);
         }
-        ndp::Message::NeighborAdvert { solicited, overriding, target, options, .. } => {
+        ndp::Message::NeighborAdvert { router, solicited, overriding, target, options } => {
             // An answer to a question cannot have gone to a group.
             if *solicited && dst.is_multicast() {
                 return context.dropped(DropReason::TransportHeader);
@@ -509,13 +511,24 @@ pub(crate) fn ndp_input(context: &mut Context<'_>, packet: &Packet<'_>, message:
                 neighbor.confirmed.store(0, Ordering::Release);
                 return;
             }
+            let was_router = std::mem::replace(&mut neighbor.state().router, *router);
             learn(context, iface, IpAddr::V6(*target), link, *solicited, true, false);
+            // A neighbor that has stopped being a router is no way out any more.
+            if was_router && !*router {
+                super::router::not_a_router(context, iface, *target);
+            }
         }
         ndp::Message::RouterSolicit { options } | ndp::Message::RouterAdvert { options, .. } => {
             // Whoever says what its hardware address is, is remembered by it.
             if let (false, Some(link)) = (src.is_unspecified(), options.source_link) {
                 learn(context, iface, IpAddr::V6(src), link, false, true, true);
             }
+            if matches!(message, ndp::Message::RouterAdvert { .. })
+                && let Some(neighbor) = iface.state.link.as_ref().and_then(|link| link.neighbors.get(IpAddr::V6(src)))
+            {
+                neighbor.state().router = true;
+            }
+            super::router::input(context, packet, message);
         }
     }
 }

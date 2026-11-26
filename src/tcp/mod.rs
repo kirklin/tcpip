@@ -131,7 +131,8 @@ pub struct TcpOptions {
     pub max_segment: Option<u16>,
     /// The type of service byte of the packets of the connection.
     pub tos: u8,
-    /// The hop limit of the packets of the connection. Unless set, 64.
+    /// The hop limit of the packets of the connection. Unless set, 64, or over IPv6 what the
+    /// routers on the link advertise.
     pub hop_limit: Option<u8>,
 }
 

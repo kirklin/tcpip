@@ -111,7 +111,7 @@ pub(crate) fn begin(inner: &Inner, iface: &Arc<Iface>, link: &Link, addr: IpAddr
     let step = if probe { Step::Probe(0) } else { Step::Announce(0) };
     if !probe && addr.is_ipv6() {
         // It is the interface's as it is.
-        return;
+        return super::router::address_ready(inner, iface, addr, now);
     }
     let iface = iface.id;
     // Hosts that start together do not all ask in the same instant.
@@ -181,6 +181,7 @@ pub(crate) fn expire(context: &mut Context<'_>, iface: &Arc<Iface>, addr: IpAddr
             taking.remove(&addr);
             drop(taking);
             context.inner.settle_address(iface.id, addr, AddressStatus::Assigned);
+            super::router::address_ready(context.inner, iface, addr, now);
         }
     }
 }
@@ -189,6 +190,7 @@ pub(crate) fn expire(context: &mut Context<'_>, iface: &Arc<Iface>, addr: IpAddr
 fn duplicate(context: &mut Context<'_>, iface: &Arc<Iface>, link: &Link, addr: IpAddr) {
     link.probing.forget(addr);
     context.inner.settle_address(iface.id, addr, AddressStatus::Duplicate);
+    super::router::address_failed(context, iface, addr);
 }
 
 /// Looks at an ARP packet of another host for what it says about the addresses of the

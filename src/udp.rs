@@ -46,7 +46,8 @@ pub struct UdpOptions {
     pub receivers: usize,
     /// The type of service of the datagrams that name none.
     pub tos: u8,
-    /// How many hops the datagrams that name no number may travel. Unless set, 64.
+    /// How many hops the datagrams that name no number may travel. Unless set, 64, or over
+    /// IPv6 what the routers on the link advertise.
     pub hop_limit: Option<u8>,
     /// Whether datagrams are sent whole or not at all. Unless set, one that is larger than
     /// the path takes is sent in fragments, and routers may cut it further.

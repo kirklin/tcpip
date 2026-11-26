@@ -4,6 +4,7 @@
 pub(crate) mod address;
 pub(crate) mod group;
 pub(crate) mod neighbor;
+pub(crate) mod router;
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -50,6 +51,12 @@ pub(crate) enum Event {
     Group { iface: u32, group: IpAddr },
     /// The answer to a query about all groups of one family is due.
     Groups { iface: u32, v6: bool },
+    /// A router advertisement of the interface is due.
+    Advertise { iface: u32 },
+    /// The interface asks for routers once more.
+    Solicit { iface: u32 },
+    /// Something the interface learned from router advertisements runs out.
+    Learned { iface: u32 },
 }
 
 /// The events of the link layer of a stack, by when they are due.
@@ -128,6 +135,21 @@ pub(crate) fn expire(context: &mut Context<'_>) {
             Event::Groups { iface, v6 } => {
                 if let Some(iface) = config.interface(iface) {
                     group::expire_all(context, iface, v6);
+                }
+            }
+            Event::Advertise { iface } => {
+                if let Some(iface) = config.interface(iface) {
+                    router::advertise(context, iface);
+                }
+            }
+            Event::Solicit { iface } => {
+                if let Some(iface) = config.interface(iface) {
+                    router::solicit(context, iface);
+                }
+            }
+            Event::Learned { iface } => {
+                if let Some(iface) = config.interface(iface) {
+                    router::expire(context, iface);
                 }
             }
         }

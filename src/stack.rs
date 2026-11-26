@@ -18,6 +18,7 @@ use crate::ip::route::{Hop, Routes};
 use crate::ip::{self, Context};
 use crate::link::address::{AddressStatus, Pending};
 use crate::link::group::Groups;
+use crate::link::router::{RouterAdvertisements, Routers};
 use crate::link::{self, Link};
 use crate::port::{Port, PortState};
 use crate::random::{Key, Keys, Numbers};
@@ -72,9 +73,26 @@ pub struct InterfaceBuilder {
     any_address: bool,
     proxy: Vec<Prefix>,
     conflict_detection: bool,
+    advertise: Option<RouterAdvertisements>,
+    accept_advertisements: bool,
 }
 
 impl InterfaceBuilder {
+    /// Has an Ethernet interface advertise itself as a router to the hosts on its link, with
+    /// what `advertised` says. [`Interface::advertise`] changes or ends that later.
+    pub fn router_advertisements(mut self, advertised: RouterAdvertisements) -> InterfaceBuilder {
+        self.advertise = Some(advertised);
+        self
+    }
+
+    /// Whether an Ethernet interface takes what the routers on its link advertise: its way
+    /// out, the prefixes on the link and the addresses it makes from them, the MTU, the hop
+    /// limit and the DNS servers. It does not unless told to.
+    pub fn accept_router_advertisements(mut self, accept: bool) -> InterfaceBuilder {
+        self.accept_advertisements = accept;
+        self
+    }
+
     /// The prefixes an Ethernet interface that takes packets to every address stands in
     /// for: whoever on the link asks for the hardware address of an address in one of them
     /// is given that of the interface, so that what hosts on the link send to such
@@ -137,6 +155,20 @@ pub(crate) struct Iface {
     pub pending: Vec<Pending>,
     /// The groups the application has the interface listen to.
     pub groups: Vec<IpAddr>,
+    /// What the interface tells the hosts on its link as a router, if it does.
+    pub advertise: Option<Arc<RouterAdvertisements>>,
+    /// Whether the interface takes what the routers on its link advertise.
+    pub accept_advertisements: bool,
+    /// The addresses that are made to change after a while: the connections the stack opens
+    /// come from them where there is a choice (RFC 6724, section 5, rule 7).
+    pub temporary: Vec<IpAddr>,
+    /// The addresses that are no longer used for new connections (rule 3).
+    pub deprecated: Vec<IpAddr>,
+    /// The DNS servers the routers on the link have advertised.
+    pub dns: Vec<Ipv6Addr>,
+    /// The MTU for IPv6 and the hop limit that the routers on the link have advertised.
+    pub mtu6: Option<usize>,
+    pub hop_limit6: Option<u8>,
     pub state: Arc<IfaceState>,
 }
 
@@ -186,6 +218,14 @@ pub(crate) struct IfaceState {
     pub link: Option<Link>,
     /// The groups the interface listens to, and what it has told the routers about them.
     pub groups: Mutex<Groups>,
+    /// What the interface advertises as a router, and what it has learned from routers.
+    pub routers: Mutex<Routers>,
+}
+
+impl std::fmt::Debug for Routers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Routers").finish_non_exhaustive()
+    }
 }
 
 impl std::fmt::Debug for Groups {
@@ -204,7 +244,11 @@ pub(crate) struct Config {
     pub interfaces: Vec<Option<Arc<Iface>>>,
     /// The routes that were added, in the order they were added.
     explicit: Vec<(Prefix, Hop)>,
-    /// The routes that were added, and those that follow from the addresses of interfaces.
+    /// The routes that interfaces learned from the routers on their links, each with the
+    /// interface that learned it.
+    learned: Vec<(u32, Prefix, Hop)>,
+    /// The routes that were added, those that were learned, and those that follow from the
+    /// addresses of interfaces.
     pub routes: Routes,
     /// The local addresses and the interface each one belongs to.
     pub local: HashMap<IpAddr, u32, Key>,
@@ -214,7 +258,7 @@ pub(crate) struct Config {
 
 impl Config {
     fn new(keys: &Keys) -> Config {
-        let state = Arc::new(IfaceState { ports: Box::new([]), counters: Counters::default(), link: None, groups: Mutex::default() });
+        let state = Arc::new(IfaceState { ports: Box::new([]), counters: Counters::default(), link: None, groups: Mutex::default(), routers: Mutex::default() });
         let loopback = Iface {
             id: LOOPBACK,
             kind: Kind::Loopback,
@@ -226,10 +270,17 @@ impl Config {
             addresses: vec![Prefix::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8).expect("eight bits fit"), Prefix::host(IpAddr::V6(Ipv6Addr::LOCALHOST))],
             pending: Vec::new(),
             groups: Vec::new(),
+            advertise: None,
+            accept_advertisements: false,
+            temporary: Vec::new(),
+            deprecated: Vec::new(),
+            dns: Vec::new(),
+            mtu6: None,
+            hop_limit6: None,
             state,
         };
         let mut config =
-            Config { version: 0, interfaces: vec![Some(Arc::new(loopback))], explicit: Vec::new(), routes: Routes::default(), local: HashMap::with_hasher(keys.tables), broadcasts: Vec::new() };
+            Config { version: 0, interfaces: vec![Some(Arc::new(loopback))], explicit: Vec::new(), learned: Vec::new(), routes: Routes::default(), local: HashMap::with_hasher(keys.tables), broadcasts: Vec::new() };
         config.derive();
         config
     }
@@ -239,7 +290,11 @@ impl Config {
         let mut routes = Routes::default();
         self.local.clear();
         self.broadcasts.clear();
-        // The routes that were added have the last word about a prefix.
+        // What routers advertised first: the addresses of interfaces and the routes that
+        // were added have the last word about a prefix.
+        for (_, prefix, hop) in &self.learned {
+            routes.insert(prefix.network(), *hop);
+        }
         for iface in self.interfaces.iter().flatten() {
             for prefix in &iface.addresses {
                 routes.insert(prefix.network(), Hop { interface: iface.id, gateway: None });
@@ -541,6 +596,29 @@ impl Inner {
         self.reassembly_next.store(deadline.map_or(u64::MAX, |deadline| deadline.as_nanos()), Ordering::Release);
     }
 
+    /// Notes what the interface `iface` has learned from the routers on its link, in place of
+    /// what it had learned before. A configuration that says the same already stays as it is.
+    pub fn learned(&self, iface: u32, routes: Vec<(Prefix, Hop)>, deprecated: Vec<IpAddr>, dns: Vec<Ipv6Addr>, mtu6: Option<usize>, hop_limit6: Option<u8>) {
+        let config = self.config();
+        let Some(known) = config.interface(iface) else { return };
+        let same_routes = config.learned.iter().filter(|(owner, ..)| *owner == iface).map(|(_, prefix, hop)| (*prefix, *hop)).eq(routes.iter().copied());
+        if same_routes && known.deprecated == deprecated && known.dns == dns && known.mtu6 == mtu6 && known.hop_limit6 == hop_limit6 {
+            return;
+        }
+        let _ = self.update(|config| {
+            config.learned.retain(|(owner, ..)| *owner != iface);
+            config.learned.extend(routes.iter().map(|(prefix, hop)| (iface, *prefix, *hop)));
+            let slot = config.interfaces.get_mut(iface as usize).and_then(Option::as_mut).ok_or(Error::Closed)?;
+            let mut changed = (**slot).clone();
+            changed.deprecated = deprecated;
+            changed.dns = dns;
+            changed.mtu6 = mtu6;
+            changed.hop_limit6 = hop_limit6;
+            *slot = Arc::new(changed);
+            Ok(())
+        });
+    }
+
     /// Wakes whoever sleeps until the next timer of the stack: a timer has moved forward.
     pub fn ring_alarm(&self) {
         self.alarm.ring();
@@ -601,7 +679,7 @@ impl Stack {
             let id = config.interfaces.len() as u32;
             let ports = (0..builder.ports).map(|_| PortState::default()).collect();
             let link = matches!(builder.kind, Kind::Ethernet(_)).then(|| Link::new(keys.tables));
-            let state = Arc::new(IfaceState { ports, counters: Counters::default(), link, groups: Mutex::default() });
+            let state = Arc::new(IfaceState { ports, counters: Counters::default(), link, groups: Mutex::default(), routers: Mutex::default() });
             config.interfaces.push(Some(Arc::new(Iface {
                 id,
                 kind: builder.kind,
@@ -613,6 +691,13 @@ impl Stack {
                 addresses: Vec::new(),
                 pending: Vec::new(),
                 groups: Vec::new(),
+                advertise: builder.advertise.clone().map(Arc::new),
+                accept_advertisements: builder.accept_advertisements,
+                temporary: Vec::new(),
+                deprecated: Vec::new(),
+                dns: Vec::new(),
+                mtu6: None,
+                hop_limit6: None,
                 state,
             })));
             Ok(id)
@@ -785,8 +870,9 @@ fn change_interface(inner: &Inner, id: u32, change: impl FnOnce(&mut Iface) -> R
     })
 }
 
-/// Gives the interface `id` an address.
-pub(crate) fn add_address(inner: &Inner, id: u32, address: Prefix) -> Result<()> {
+/// Gives the interface `id` an address; `temporary` marks one that is made to be used for
+/// the connections the stack opens and to change after a while.
+pub(crate) fn add_address(inner: &Inner, id: u32, address: Prefix, temporary: bool) -> Result<()> {
     let addr = address.addr();
     if addr.is_unspecified() || addr.is_multicast() || address.broadcast().is_some_and(|broadcast| IpAddr::V4(broadcast) == addr) {
         return Err(Error::AddressNotAvailable);
@@ -801,6 +887,9 @@ pub(crate) fn add_address(inner: &Inner, id: u32, address: Prefix) -> Result<()>
             iface.pending.push(Pending { prefix: address, status: AddressStatus::Tentative });
         } else {
             iface.addresses.push(address);
+        }
+        if temporary {
+            iface.temporary.push(addr);
         }
         Ok(())
     })?;
@@ -825,6 +914,8 @@ pub(crate) fn remove_address(inner: &Inner, id: u32, addr: IpAddr) -> Result<()>
         let before = iface.addresses.len() + iface.pending.len();
         iface.addresses.retain(|prefix| prefix.addr() != addr);
         iface.pending.retain(|pending| pending.prefix.addr() != addr);
+        iface.temporary.retain(|known| *known != addr);
+        iface.deprecated.retain(|known| *known != addr);
         if iface.addresses.len() + iface.pending.len() == before { Err(Error::AddressNotAvailable) } else { Ok(()) }
     })?;
     let iface = inner.config().interface(id).cloned().ok_or(Error::Closed)?;
@@ -868,6 +959,8 @@ impl Interface {
             any_address: false,
             proxy: Vec::new(),
             conflict_detection: true,
+            advertise: None,
+            accept_advertisements: false,
         }
     }
 
@@ -901,12 +994,44 @@ impl Interface {
     /// far that is. An interface that was set up without that check uses the address from
     /// this call on.
     pub fn add_address(&self, address: Prefix) -> Result<()> {
-        add_address(&self.stack.inner, self.id, address)
+        add_address(&self.stack.inner, self.id, address, false)
     }
 
     /// Takes an address from the interface.
     pub fn remove_address(&self, addr: IpAddr) -> Result<()> {
         remove_address(&self.stack.inner, self.id, addr)
+    }
+
+    /// Has the interface advertise itself as a router to the hosts on its link, with what
+    /// `advertised` says, or stop doing so. Hosts that take the advertisements make their
+    /// addresses from the prefixes and send what is not for their link to this interface.
+    pub fn advertise(&self, advertised: Option<RouterAdvertisements>) -> Result<()> {
+        let inner = &self.stack.inner;
+        let before = self.iface()?;
+        if before.link_address().is_none() || advertised.as_ref().is_some_and(|advertised| advertised.prefixes.iter().any(Prefix::is_ipv4)) {
+            return Err(Error::InvalidInput);
+        }
+        let advertised = advertised.map(Arc::new);
+        self.change(|iface| {
+            iface.advertise = advertised.clone();
+            Ok(())
+        })?;
+        let now = inner.time();
+        match (&before.advertise, &advertised) {
+            (_, Some(_)) => link::router::begin(inner, &before, now),
+            (Some(old), None) => {
+                let mut context = Context::new(inner, now);
+                link::router::end(&mut context, &self.iface()?, old);
+                context.finish();
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
+
+    /// The DNS servers that the routers on the link have advertised to the interface.
+    pub fn dns_servers(&self) -> Vec<Ipv6Addr> {
+        self.iface().map(|iface| iface.dns.clone()).unwrap_or_default()
     }
 
     /// Has the interface listen to a multicast group: what is sent to the group arrives at
