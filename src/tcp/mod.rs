@@ -8,6 +8,7 @@ pub(crate) mod fastopen;
 pub(crate) mod input;
 pub(crate) mod listen;
 pub(crate) mod output;
+pub(crate) mod pmtu;
 pub(crate) mod ports;
 pub(crate) mod rate;
 pub(crate) mod recovery;

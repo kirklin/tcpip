@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use super::congestion::{self, Congestion};
 use super::listen::Listener;
+use super::pmtu::{self, Search};
 use super::rate::{Pace, PipeAck, Rate};
 use super::recovery::Recovery;
 use super::recv::Receiver;
@@ -19,6 +20,7 @@ use super::{Info, State, TcpOptions, Tuple, fastopen};
 use crate::error::Error;
 use crate::ip::{Context, Path};
 use crate::random::Keys;
+use crate::stack::Inner;
 use crate::sync::atomic::{AtomicBool, AtomicU64};
 use crate::time::Instant;
 use crate::wire::{ipv4, ipv6, tcp};
@@ -245,10 +247,15 @@ pub(crate) struct Tcb {
     pub unanswered: u32,
     /// The way to the peer, and the configuration it was found in.
     pub path: Option<(Path, u64)>,
-    /// The largest packet the interface to the peer takes.
+    /// The largest packet the path to the peer takes, as far as the connection knows.
     pub pmtu: usize,
+    /// Whether that is less than the interface takes: packets of that size were found not to
+    /// arrive.
+    pub pmtu_learned: bool,
     /// The largest payload the peer takes in a segment, as its SYN named it.
     pub peer_mss: u32,
+    /// The search for a larger path MTU, on a connection that has reason to look for one.
+    pub search: Option<Search>,
     /// The port of the interface the packets of the connection leave through.
     pub port: usize,
     /// What waits in the output queues for the connection.
@@ -403,7 +410,9 @@ impl Tcb {
             unanswered: 0,
             path: None,
             pmtu: mtu,
+            pmtu_learned: false,
             peer_mss: u32::MAX,
+            search: None,
             port: 0,
             flow: Arc::default(),
             flow_label: 0,
@@ -438,9 +447,35 @@ impl Tcb {
         self.snd.mss = if self.ts.is_some() { mss.saturating_sub(12).max(MIN_MSS) } else { mss };
     }
 
+    /// Takes what the stack remembers of the path to the peer, for a connection that is
+    /// being set up: a path MTU below that of the interface, which the connection will
+    /// test again once the memory of it has run out.
+    pub fn recall_path(&mut self, inner: &Inner, now: Instant) {
+        let remembered = inner.path_mtus.get(self.tuple.remote.ip(), now);
+        if let Some(mtu) = remembered.filter(|mtu| *mtu < self.pmtu) {
+            self.search = Some(Search::new(mtu, self.pmtu, now + pmtu::KEPT));
+            self.pmtu = mtu;
+            self.pmtu_learned = true;
+            self.update_mss();
+        }
+    }
+
+    /// The largest packet that is worth sending to the peer: what the interface takes, and
+    /// no more than holds the largest segment the peer takes.
+    pub fn mtu_ceiling(&self) -> usize {
+        let interface = self.path.as_ref().map_or(self.pmtu, |(path, _)| path.mtu());
+        interface.min((self.peer_mss as usize).saturating_add(headers_len(self.tuple.remote.ip())))
+    }
+
     /// Follows the interface the connection leaves through to a new MTU.
     pub fn follow_interface(&mut self, mtu: usize) {
-        self.pmtu = mtu;
+        self.pmtu = if self.pmtu_learned { self.pmtu.min(mtu) } else { mtu };
+        self.pmtu_learned &= self.pmtu < mtu;
+        if let Some(search) = &mut self.search {
+            search.high = mtu;
+            search.low = search.low.min(self.pmtu);
+            search.probe = None;
+        }
         self.update_mss();
     }
 

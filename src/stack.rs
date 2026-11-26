@@ -24,7 +24,7 @@ use crate::tcp::listen::{ListenOptions, Listeners, Local};
 use crate::tcp::output::ResetLimiter;
 use crate::tcp::ports::Ports;
 use crate::tcp::shard::{Alarm, ConnId, ShardCell};
-use crate::tcp::{TcpOptions, Tuple, demux, fastopen};
+use crate::tcp::{TcpOptions, Tuple, demux, fastopen, pmtu};
 use crate::time::Instant;
 
 /// The interface that packets between local addresses pass through.
@@ -315,6 +315,7 @@ impl Builder {
                 let_go_order: AtomicU64::new(0),
                 resets: Mutex::new(ResetLimiter::new(now)),
                 fast_open: Mutex::new(fastopen::Cache::new(keys.tables)),
+                path_mtus: pmtu::Paths::new(keys.tables),
                 clock: self.clock,
                 keys,
             }),
@@ -350,6 +351,8 @@ pub(crate) struct Inner {
     pub resets: Mutex<ResetLimiter>,
     /// What the stack remembers of servers for TCP Fast Open.
     pub fast_open: Mutex<fastopen::Cache>,
+    /// What the stack remembers of the largest packets that paths take.
+    pub path_mtus: pmtu::Paths,
     /// The connections that their applications have let go of and that have not ended yet,
     /// in the order they were let go of: where each lives.
     pub let_go: Mutex<BTreeMap<u64, (u32, ConnId)>>,

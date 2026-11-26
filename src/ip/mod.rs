@@ -397,6 +397,9 @@ pub(crate) struct Egress {
     pub hop_limit: Option<u8>,
     /// Whether routers on the way may cut an IPv4 packet into fragments.
     pub dont_fragment: bool,
+    /// The largest packet the path is known to take, if that is less than the interface
+    /// takes; zero if nothing is known.
+    pub mtu: usize,
     /// The label of the flow, for IPv6.
     pub flow_label: u32,
     /// The transport header, and for small messages what follows it.
@@ -428,6 +431,7 @@ impl Egress {
             tos: 0,
             hop_limit: None,
             dont_fragment: false,
+            mtu: 0,
             flow_label: 0,
             header: SmallVec::new(),
             body: SmallVec::new(),
@@ -511,7 +515,8 @@ pub(crate) fn send(context: &mut Context<'_>, path: &Path, mut egress: Egress) -
         context.looped.push_back(Looped { bytes, memory, checksum, gso });
         return Ok(());
     }
-    if egress.gso.is_none() && total > path.mtu() {
+    let limit = if egress.mtu == 0 { path.mtu() } else { egress.mtu.min(path.mtu()) };
+    if egress.gso.is_none() && total > limit {
         context.dropped(DropReason::TooBig);
         return Err(Error::MessageTooLong);
     }

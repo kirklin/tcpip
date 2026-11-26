@@ -421,30 +421,32 @@ fn must_19_the_timeout_backs_off_and_the_window_starts_over() {
         assert_eq!(segment.seq, first[0].seq, "only the first segment goes again");
         again.push((at.as_millis(), segment.data.len()));
     }
-    assert_eq!(again, [(200, 1460), (600, 1460), (1400, 1460), (3000, 1460), (6200, 1460)]);
+    // From the third timeout on the size of the packets may be what the path drops: the
+    // segment is 1024 bytes long (RFC 4821, section 7.7).
+    assert_eq!(again, [(200, 1460), (600, 1460), (1400, 1024), (3000, 1024), (6200, 1024)]);
     let info = stream.info();
-    assert_eq!((info.mss, info.congestion_window, info.slow_start_threshold, info.timeouts), (1460, 1460, 7300, 5));
+    assert_eq!((info.mss, info.congestion_window, info.slow_start_threshold, info.timeouts), (1024, 1024, 7300, 5));
     assert_eq!(info.rto, ms(6400));
     // Slow start: every acknowledgment opens the window by what it acknowledges.
-    peer.ack = first[0].seq + 1460;
+    peer.ack = first[0].seq + 1024;
     peer.send(&mut script, ACK, b"");
-    assert_eq!(stream.info().congestion_window, 2920);
+    assert_eq!(stream.info().congestion_window, 2048);
     assert_eq!(stream.info().rto, ms(200), "the timeout is back where it was");
     let again = sent(&mut script, &mut peer);
-    assert_eq!(again.iter().map(|segment| segment.seq - first[0].seq).collect::<Vec<_>>(), [1460, 2920]);
-    peer.ack = first[0].seq + 3 * 1460;
+    assert_eq!(again.iter().map(|segment| segment.seq - first[0].seq).collect::<Vec<_>>(), [1024, 2048]);
+    peer.ack = first[0].seq + 3 * 1024;
     peer.send(&mut script, ACK, b"");
-    assert_eq!(stream.info().congestion_window, 5840);
+    assert_eq!(stream.info().congestion_window, 4096);
     assert_eq!(sent(&mut script, &mut peer).len(), 4);
     // Above the threshold the window grows by a segment for every window acknowledged.
-    peer.ack = first[0].seq + 7 * 1460;
+    peer.ack = first[0].seq + 7 * 1024;
     peer.send(&mut script, ACK, b"");
     assert_eq!(stream.info().congestion_window, 7300, "slow start ends at the threshold");
     sent(&mut script, &mut peer);
-    peer.ack = first[0].seq + 10 * 1460;
+    peer.ack = first[0].seq + 14 * 1024;
     peer.send(&mut script, ACK, b"");
     let window = stream.info().congestion_window;
-    assert!((7300..=7300 + 1460).contains(&window), "{window}");
+    assert!((7300..=7300 + 1024).contains(&window), "{window}");
 }
 
 #[test]

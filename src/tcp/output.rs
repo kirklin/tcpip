@@ -11,7 +11,8 @@ use xtun_wire::{Checksum, Gso, GsoKind};
 use super::congestion::initial_window;
 use super::conn::{MAX_PROBE_INTERVAL, MAX_RETRIES, Probe, REROUTE_RETRIES, SYN_ACK_RETRIES, SYN_RETRIES, Tcb, headers_len, mss_for};
 use super::input::Segment;
-use super::recovery::{self, Wait};
+use super::pmtu::{self, BASE_MSS, Search};
+use super::recovery::{self, Phase, Wait};
 use super::rtt::MAX_RTO;
 use super::seq::narrow;
 use super::{State, Tuple, fastopen};
@@ -331,7 +332,9 @@ fn transmit(context: &mut Context<'_>, conn: &mut Tcb, path: &Path, mut load: Lo
         // may not, nor may a segment without data (RFC 3168, sections 6.1.4 and 6.1.5).
         egress.tos |= ECN_CAPABLE;
     }
-    if load.len > mss {
+    // A probe for a larger path MTU is one packet that is longer than the others.
+    let probe = conn.search.as_ref().and_then(|search| search.probe).is_some_and(|(start, end, _)| start == load.start && end == load.start + load.len);
+    if load.len > mss && !probe {
         // More than a packet holds: the device cuts it into packets of the size the
         // connection sends, of which only the first says that the window was reduced.
         let kind = if tuple.remote.is_ipv4() { GsoKind::Tcp4 { ecn: slowed } } else { GsoKind::Tcp6 { ecn: slowed } };
@@ -552,6 +555,36 @@ fn send_probe(context: &mut Context<'_>, conn: &mut Tcb, path: &Path) {
     loss.rtt_since_probe = false;
 }
 
+/// How many packets' worth of window a connection has before it probes for a larger path
+/// MTU: with fewer, a probe that is lost may not be told from the acknowledgments that
+/// follow it, and costs a timeout (RFC 4821, section 7.5).
+const PROBE_WINDOW: u64 = 11;
+
+/// The probe for a larger path MTU, if the connection searches for one and this is the
+/// moment for it: a segment of new data that fills a packet of the size to try. Returns the
+/// size with it.
+fn mtu_probe(conn: &mut Tcb, now: Instant) -> Option<(Load, usize)> {
+    let ceiling = conn.mtu_ceiling();
+    let search = conn.search.as_mut()?;
+    search.high = search.high.min(ceiling);
+    let quiet = conn.snd.loss.phase == Phase::Open && conn.snd.records.lost == 0 && !conn.rcv.has_gap();
+    if search.probe.is_some() || now < search.next || !quiet || !matches!(conn.state, State::Established | State::CloseWait) {
+        return None;
+    }
+    let size = search.size()?;
+    let mss = u64::from(conn.snd.mss);
+    let timestamps = if conn.ts.is_some() { 12 } else { 0 };
+    let len = u64::from(mss_for(size, conn.tuple.remote.ip())).saturating_sub(timestamps);
+    let (snd, window) = (&conn.snd, u64::from(conn.snd.cc.window()));
+    let in_flight = conn.in_flight();
+    let fits = len > mss
+        && window >= PROBE_WINDOW * mss
+        && in_flight + len <= window
+        && snd.nxt + len <= snd.una + snd.wnd
+        && snd.queue.end().saturating_sub(snd.nxt) >= len;
+    fits.then_some((Load { start: snd.nxt, len, syn: false, fin: false, again: false }, size))
+}
+
 /// How many bytes the pace of the connection lets out now. If none, its timer is set for the
 /// moment that it lets some out.
 fn paced(conn: &mut Tcb, now: Instant) -> Option<u64> {
@@ -604,6 +637,13 @@ pub(crate) fn run(context: &mut Context<'_>, conn: &mut Tcb) {
         }
         if std::mem::take(&mut conn.snd.loss.probe_due) && conn.is_synchronized() {
             send_probe(context, conn, &path);
+        }
+        if let Some((load, size)) = mtu_probe(conn, now) {
+            // One packet that is longer than the path is known to take, to see whether it
+            // arrives (RFC 4821).
+            conn.search.as_mut().expect("a probe belongs to a search").probe = Some((load.start, load.start + load.len, size));
+            transmit(context, conn, &path, load);
+            sent = true;
         }
         conn.timers.pace = None;
         loop {
@@ -786,6 +826,18 @@ fn timeout(context: &mut Context<'_>, conn: &mut Tcb) {
     if conn.snd.retries == REROUTE_RETRIES {
         // The way that was used may be the reason: the next segment looks for one anew.
         conn.path = None;
+        if conn.is_synchronized() && conn.snd.mss > BASE_MSS {
+            // Or the size of the packets is, on a path that drops what is too large for it
+            // and says nothing. The connection goes on with small segments, and searches
+            // upward from there by probing (RFC 4821, section 7.7).
+            let remote = conn.tuple.remote.ip();
+            let ceiling = conn.mtu_ceiling();
+            let timestamps = if conn.ts.is_some() { 12 } else { 0 };
+            conn.pmtu = (BASE_MSS as usize + timestamps + headers_len(remote)).max(pmtu::floor(remote));
+            conn.pmtu_learned = true;
+            conn.update_mss();
+            conn.search = Some(Search::new(conn.pmtu, ceiling, now));
+        }
     }
     if conn.state == State::SynSent {
         // Something on the way may drop SYNs that ask for congestion notification: the SYN

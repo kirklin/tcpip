@@ -369,6 +369,7 @@ fn open(context: &mut Context<'_>, shard: &mut Shard, index: usize, segment: Seg
     conn.path = Some((path, config.version));
     conn.peer_syn = Some(Box::new((segment.options, segment.interface)));
     conn.rcv.irs = segment.seq;
+    conn.recall_path(context.inner, context.now);
     negotiate(context, &mut conn, &segment.options);
     conn.ecn = asks_for_ecn(flags) && conn.takes_ecn();
     // The window of a SYN is not scaled.
@@ -429,6 +430,7 @@ fn offer_cookie(context: &mut Context<'_>, listener: &Listener, segment: &Segmen
     conn.port = segment.port;
     conn.path = Some((path, context.config.version));
     conn.rcv.irs = segment.seq;
+    conn.recall_path(context.inner, now);
     negotiate(context, &mut conn, &segment.options);
     // Without a timestamp nothing remembers that the two ends agreed on congestion
     // notification: they do not.
@@ -479,6 +481,7 @@ fn from_cookie(context: &mut Context<'_>, shard: &mut Shard, index: usize, segme
     conn.peer_syn = Some(Box::new((syn, segment.interface)));
     conn.listener = Some(listener);
     conn.rcv.irs = segment.seq.wrapping_sub(1);
+    conn.recall_path(context.inner, now);
     negotiate(context, &mut conn, &syn);
     conn.ecn = offer.is_some_and(|offer| offer.ecn) && conn.takes_ecn();
     // The answer to the SYN went out when the cookie was made. When, nobody knows: it

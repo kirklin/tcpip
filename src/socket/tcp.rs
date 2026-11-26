@@ -681,6 +681,7 @@ fn open(stack: &Stack, local: Option<SocketAddr>, peer: SocketAddr, options: Tcp
         conn.ts_offset = timestamp_offset(keys, &tuple);
         conn.flow_label = flow_label(keys, &tuple);
         conn.path = Some((path.clone(), config.version));
+        conn.recall_path(inner, now);
         conn.owned = true;
         conn.fast_open = fast_open;
         conn.syn_deferred = matches!(fast_open, Some(fastopen::Client::Cookie { .. }));

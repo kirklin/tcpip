@@ -25,6 +25,7 @@ fn echo_reply(context: &mut Context<'_>, packet: &Packet<'_>, id: u16, seq: u16)
     };
     let mut egress = Egress::new(packet.src, packet.protocol);
     egress.port = packet.port;
+    egress.mtu = context.inner.path_mtus.get(packet.src, context.now).unwrap_or(0);
     egress.body = packet.keep(context.inner, data);
     let config = context.config.clone();
     // An answer to a link-local address leaves through the interface the request came in on.

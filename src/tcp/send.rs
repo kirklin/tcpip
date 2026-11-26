@@ -556,6 +556,11 @@ impl Records {
         }
     }
 
+    /// Whether the stretch that holds offset `at` counts as lost.
+    pub fn lost_at(&self, at: u64) -> bool {
+        self.find(at).is_some_and(|index| self.list[index].lost)
+    }
+
     /// Takes back that anything counts as lost: what was sent is on its way after all.
     pub fn unmark_lost(&mut self) {
         for record in &mut self.list {

@@ -64,7 +64,7 @@ pub(crate) struct Recovery {
     pub by_mark: bool,
     /// The congestion control was told of congestion when the repair that is under way
     /// began, and is told when it ends. A repair of what went missing for another reason,
-    /// such as a handshake whose other end has not seen this end's part of it, goes without.
+    /// such as packets too large for the path, goes without.
     pub reduced: bool,
     pub wait: Wait,
     /// When the retransmission timeout last started to count (RFC 6298, section 5): when
@@ -558,14 +558,22 @@ pub(crate) fn on_ack(context: &mut Context<'_>, conn: &mut Tcb, ack: u64, seg: &
         && conn.snd.dupacks >= DUP_THRESH
         && conn.snd.records.lost == 0
     {
-        // The first packet that is outstanding.
-        conn.snd.records.lose_first(mss, &mut dropped);
+        // The first packet that is outstanding; a probe for a larger path MTU is one
+        // packet, however long.
+        let probe = conn.search.as_ref().and_then(|search| search.probe).filter(|(start, _, _)| *start == una);
+        conn.snd.records.lose_first(probe.map_or(mss, |(start, end, _)| end - start), &mut dropped);
     }
     report_lost(conn, now, &mut dropped, flight);
     if conn.snd.records.lost > 0 {
         // A loss while the window comes down for a mark: the same reduction covers it, and
         // from here on it is a loss that is repaired.
         conn.snd.loss.by_mark = false;
+    }
+    if probe_fate(context, conn) && matches!(conn.snd.loss.phase, Phase::Open | Phase::Disorder) {
+        // A probe for a larger path MTU went missing and nothing else did: its size was
+        // the reason. What it carried goes again in packets of the size that passes, and
+        // the window stays (RFC 4821, section 7.7).
+        resend_without_reduction(conn);
     }
     if matches!(conn.snd.loss.phase, Phase::Open | Phase::Disorder) {
         if conn.snd.records.lost > 0 {
@@ -639,6 +647,9 @@ pub(crate) fn reorder_timeout(context: &mut Context<'_>, conn: &mut Tcb) {
     let mut dropped = Vec::new();
     detect(conn, now, false, &mut dropped);
     report_lost(conn, now, &mut dropped, flight);
+    if probe_fate(context, conn) && matches!(conn.snd.loss.phase, Phase::Open | Phase::Disorder) {
+        resend_without_reduction(conn);
+    }
     if matches!(conn.snd.loss.phase, Phase::Open | Phase::Disorder) && conn.snd.records.lost > 0 {
         enter_recovery(conn, now, flight, CongestionEvent::Loss);
     }
@@ -665,6 +676,7 @@ pub(crate) fn on_timeout(context: &mut Context<'_>, conn: &mut Tcb, first: bool)
     let mut dropped = Vec::new();
     conn.snd.records.lose_on_timeout(wait, now, &mut dropped);
     report_lost(conn, now, &mut dropped, flight);
+    probe_fate(context, conn);
     let loss = &mut conn.snd.loss;
     // The timeout is looked into before everything goes again, unless it interrupts a
     // repair that is under way.
@@ -716,6 +728,36 @@ fn resend_without_reduction(conn: &mut Tcb) {
     loss.undo = None;
     loss.undo_retrans = None;
     loss.retrans_stamp = None;
+}
+
+/// What became of the probe for a larger path MTU, after an acknowledgment or a timer has
+/// been handled (RFC 4821, section 7.6). Returns whether the probe was found to be lost and
+/// nothing else was.
+fn probe_fate(context: &Context<'_>, conn: &mut Tcb) -> bool {
+    let Some((start, end, _)) = conn.search.as_ref().and_then(|search| search.probe) else { return false };
+    let now = context.now;
+    let ceiling = conn.mtu_ceiling();
+    if conn.snd.una >= end {
+        // It arrived: packets of its size pass.
+        let search = conn.search.as_mut().expect("the probe belongs to a search");
+        let size = search.passed(now, ceiling);
+        conn.pmtu = size;
+        conn.pmtu_learned = size < ceiling;
+        conn.update_mss();
+        let remembered = &context.inner.path_mtus;
+        if conn.pmtu_learned {
+            remembered.set(conn.tuple.remote.ip(), size, now);
+        } else {
+            remembered.forget(conn.tuple.remote.ip());
+            conn.search = None;
+        }
+        return false;
+    }
+    if !conn.snd.records.lost_at(start.max(conn.snd.una)) {
+        return false;
+    }
+    conn.search.as_mut().expect("the probe belongs to a search").failed(now, ceiling);
+    conn.snd.records.lost == end - start.max(conn.snd.una)
 }
 
 /// How long after sending the connection probes for the loss of the end of a flight (RFC
