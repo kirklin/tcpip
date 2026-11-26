@@ -1,13 +1,16 @@
-//! Packets for other hosts are passed on.
+//! Packets for other hosts are passed on, and the hooks of the application see every packet.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use tcpip::ip::hook::Packet;
 use tcpip::wire::ethernet::Address;
 use tcpip::wire::tcp::Flags;
 use tcpip::wire::{arp, icmpv4, icmpv6, ipv4, protocol};
-use tcpip::{DropReason, Instant, Interface, InterfaceBuilder, Offload, Port, Received, Route, Stack};
+use tcpip::{Datagram, DropReason, Hook, Instant, Interface, InterfaceBuilder, Local, Offload, Port, Received, Route, Stack, UdpOptions, Verdict};
 use tcpip_sim::packet::{self, Ip, Parsed, Sent, Tcp, Transport, udp};
 use xtun_wire::{Checksum, Gso, GsoKind};
 
@@ -240,4 +243,209 @@ fn a_packet_that_is_passed_on_to_an_ethernet_waits_for_its_neighbor() {
     assert_eq!(router.sent(&router.far).len(), 3, "the neighbor was asked three times");
     assert_eq!((router.drops(DropReason::Neighbor), router.stack.memory_used()), (1, 0));
     let _ = &router.far_interface;
+}
+
+/// What a test has a hook do with a packet at the point that is named.
+type Act = Box<dyn Fn(&str, &mut Packet<'_>) -> Verdict + Send + Sync>;
+
+/// A hook that notes where it is called and does what a test tells it to.
+#[derive(Default)]
+struct Recorder {
+    seen: Mutex<Vec<String>>,
+    act: Mutex<Option<Act>>,
+    calls: AtomicUsize,
+}
+
+impl Recorder {
+    fn at(&self, point: &str, packet: &mut Packet<'_>) -> Verdict {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let ports = packet.src_port().zip(packet.dst_port()).map_or(String::new(), |(src, dst)| format!(" {src}>{dst}"));
+        self.seen.lock().unwrap().push(format!("{point} {}>{}{ports} in {:?} out {:?}", packet.src(), packet.dst(), packet.arrived_on(), packet.leaves_through()));
+        match &*self.act.lock().unwrap() {
+            Some(act) => act(point, packet),
+            None => Verdict::Accept,
+        }
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.seen.lock().unwrap())
+    }
+
+    fn act(&self, act: impl Fn(&str, &mut Packet<'_>) -> Verdict + Send + Sync + 'static) {
+        *self.act.lock().unwrap() = Some(Box::new(act));
+    }
+}
+
+impl Hook for Recorder {
+    fn prerouting(&self, packet: &mut Packet<'_>) -> Verdict {
+        self.at("prerouting", packet)
+    }
+
+    fn input(&self, packet: &mut Packet<'_>) -> Verdict {
+        self.at("input", packet)
+    }
+
+    fn forward(&self, packet: &mut Packet<'_>) -> Verdict {
+        self.at("forward", packet)
+    }
+
+    fn output(&self, packet: &mut Packet<'_>) -> Verdict {
+        self.at("output", packet)
+    }
+
+    fn postrouting(&self, packet: &mut Packet<'_>) -> Verdict {
+        self.at("postrouting", packet)
+    }
+}
+
+#[test]
+fn hooks_see_every_packet_at_the_points_of_its_way() {
+    let router = Router::plain();
+    let hook = Arc::new(Recorder::default());
+    router.stack.set_hooks(vec![hook.clone()]);
+    let socket = router.stack.udp_bind(Local::Port(53), UdpOptions::default()).unwrap();
+    // A packet for the stack.
+    router.arrive(&udp(addr("10.0.0.2:4000"), addr("10.0.0.1:53"), b"for the stack"));
+    assert_eq!(hook.take(), ["prerouting 10.0.0.2>10.0.0.1 4000>53 in Some(1) out None", "input 10.0.0.2>10.0.0.1 4000>53 in Some(1) out None"]);
+    // What the stack sends.
+    let received = socket.try_recv().unwrap();
+    socket.try_send(&[received.reply(Bytes::from_static(b"an answer"))]).unwrap();
+    assert_eq!(hook.take(), ["output 10.0.0.1>10.0.0.2 53>4000 in None out Some(1)", "postrouting 10.0.0.1>10.0.0.2 53>4000 in None out Some(1)"]);
+    assert_eq!(router.answered().len(), 1);
+    // A packet that is passed on.
+    router.arrive(&udp(addr("10.0.0.2:4000"), addr("10.0.1.2:53"), b"for another host"));
+    assert_eq!(hook.take(), [
+        "prerouting 10.0.0.2>10.0.1.2 4000>53 in Some(1) out None",
+        "forward 10.0.0.2>10.0.1.2 4000>53 in Some(1) out Some(2)",
+        "postrouting 10.0.0.2>10.0.1.2 4000>53 in Some(1) out Some(2)",
+    ]);
+    assert_eq!(router.passed_on().len(), 1);
+    // A hook that drops, and one that takes: the packet goes no further.
+    hook.act(|point, packet| match (point, packet.dst_port()) {
+        ("prerouting", Some(1)) => Verdict::Drop,
+        ("forward", Some(2)) => Verdict::Taken,
+        ("output", Some(3)) => Verdict::Drop,
+        _ => Verdict::Accept,
+    });
+    router.arrive(&udp(addr("10.0.0.2:4000"), addr("10.0.0.1:1"), b"dropped"));
+    router.arrive(&udp(addr("10.0.0.2:4000"), addr("10.0.1.2:2"), b"taken"));
+    socket.try_send(&[Datagram::to(addr("10.0.0.2:3"), Bytes::from_static(b"not sent"))]).unwrap();
+    assert_eq!(hook.take().len(), 4, "once before the routing, twice on the way through, once on the way out");
+    assert_eq!(router.drops(DropReason::Filtered), 2, "what a hook took is not counted as dropped");
+    assert!(router.passed_on().is_empty() && router.answered().is_empty());
+    // Without hooks nothing is called.
+    router.stack.set_hooks(Vec::new());
+    let before = hook.calls.load(Ordering::Relaxed);
+    router.arrive(&udp(addr("10.0.0.2:4000"), addr("10.0.0.1:53"), b"unseen"));
+    assert_eq!(hook.calls.load(Ordering::Relaxed), before);
+}
+
+#[test]
+fn a_hook_sends_packets_elsewhere_and_gives_them_other_addresses() {
+    let router = Router::plain();
+    let hook = Arc::new(Recorder::default());
+    router.stack.set_hooks(vec![hook.clone()]);
+    let socket = router.stack.udp_bind(Local::Port(5353), UdpOptions::default()).unwrap();
+    // What goes to port 53 of a host behind the stack arrives at a socket of the stack
+    // instead; what the stack passes on leaves from the stack's own address; and what the
+    // socket answers leaves as if it came from where the question went.
+    hook.act(|point, packet| {
+        match (point, packet.dst_port(), packet.src_port()) {
+            ("prerouting", Some(53), _) => {
+                packet.set_dst("10.0.0.1".parse().unwrap());
+                packet.set_dst_port(5353);
+            }
+            ("postrouting", _, Some(5353)) => {
+                packet.set_src("10.0.1.2".parse().unwrap());
+                packet.set_src_port(53);
+            }
+            ("postrouting", _, _) if packet.arrived_on().is_some() => {
+                let own: IpAddr = if packet.src().is_ipv4() { "10.0.1.1".parse().unwrap() } else { "fd01::1".parse().unwrap() };
+                packet.set_src(own);
+                packet.set_src_port(60_000);
+                packet.set_hop_limit(99);
+            }
+            _ => {}
+        }
+        Verdict::Accept
+    });
+    router.arrive(&udp(addr("10.0.0.2:4000"), addr("10.0.1.2:53"), b"a question"));
+    let received = socket.try_recv().unwrap();
+    assert_eq!((received.src, received.dst, &received.payload[..]), (addr("10.0.0.2:4000"), addr("10.0.0.1:5353"), &b"a question"[..]));
+    // The hook before the routing saw the packet once: what it changed came in anew, and
+    // was shown to the hooks behind it only.
+    let seen = hook.take();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].starts_with("prerouting 10.0.0.2>10.0.1.2 4000>53") && seen[1].starts_with("input 10.0.0.2>10.0.0.1 4000>5353"));
+    socket.try_send(&[received.reply(Bytes::from_static(b"its answer"))]).unwrap();
+    let answers = router.answered();
+    assert_eq!((answers[0].src, answers[0].dst), ("10.0.1.2".parse().unwrap(), "10.0.0.2".parse().unwrap()));
+    assert_eq!(answers[0].transport, Transport::Udp(53, 4000, b"its answer".to_vec()), "with checksums that follow what was changed");
+    // Packets that are passed on, over IPv4 and IPv6, leave from the stack's address.
+    router.arrive(&udp(addr("10.0.0.2:4000"), addr("10.0.1.2:80"), b"passed on"));
+    router.arrive(&udp(addr("[fd00::2]:4000"), addr("[fd01::2]:80"), b"passed on"));
+    let passed = router.passed_on();
+    assert_eq!(passed.len(), 2);
+    assert_eq!((passed[0].src, passed[0].hop_limit), ("10.0.1.1".parse().unwrap(), 99));
+    assert_eq!((passed[1].src, passed[1].hop_limit), ("fd01::1".parse().unwrap(), 99));
+    assert!(passed.iter().all(|packet| packet.transport == Transport::Udp(60_000, 80, b"passed on".to_vec())));
+    assert_eq!(router.stack.stats().dropped_total(), 0);
+}
+
+#[test]
+fn hooks_see_a_packet_that_is_passed_on_with_the_hops_it_leaves_with() {
+    // As netfilter shows it: the hop the stack makes is taken off before the hooks see the
+    // packet, and the hops a hook gives it are those it leaves with, down to none at all.
+    let router = Router::plain();
+    let hook = Arc::new(Recorder::default());
+    router.stack.set_hooks(vec![hook.clone()]);
+    let hops = Arc::new(Mutex::new(Vec::new()));
+    let noted = hops.clone();
+    hook.act(move |point, packet| {
+        noted.lock().unwrap().push((point.to_string(), packet.hop_limit()));
+        if point == "forward" && packet.dst_port() == Some(9) {
+            packet.set_hop_limit(0);
+        }
+        Verdict::Accept
+    });
+    for (src, dst) in [("10.0.0.2", "10.0.1.2"), ("fd00::2", "fd01::2")] {
+        let mut ip = Ip::new(src.parse().unwrap(), dst.parse().unwrap(), protocol::UDP);
+        ip.hop_limit = 17;
+        router.arrive(&packet::udp_in(&ip, 4000, 53, b"looked at"));
+        router.arrive(&packet::udp_in(&ip, 4000, 9, b"given no hops"));
+    }
+    let passed = router.passed_on();
+    assert_eq!(passed.iter().map(|packet| packet.hop_limit).collect::<Vec<_>>(), [16, 0, 16, 0]);
+    assert_eq!(passed[1].transport, Transport::Udp(4000, 9, b"given no hops".to_vec()), "with checksums that follow what was changed");
+    let seen: Vec<(String, u8)> = std::mem::take(&mut *hops.lock().unwrap());
+    let once = [("prerouting", 17), ("forward", 16), ("postrouting", 16), ("prerouting", 17), ("forward", 16), ("postrouting", 0)];
+    let expected: Vec<(String, u8)> = once.iter().chain(&once).map(|(point, hops)| (point.to_string(), *hops)).collect();
+    assert_eq!(seen, expected);
+    assert_eq!((router.stack.stats().ip().forwarded, router.stack.stats().dropped_total()), (4, 0));
+}
+
+#[test]
+fn a_hook_changes_what_a_device_finishes_the_checksum_of() {
+    // The stack leaves the checksum of what it sends to the device; a hook that changes
+    // the packet leaves it right for the device to finish.
+    let offload = Offload { tcp_segments: true, udp_segments: true, checksum: true };
+    let router = Router::new(Interface::ip().offload(offload), Interface::ip());
+    let hook = Arc::new(Recorder::default());
+    router.stack.set_hooks(vec![hook.clone()]);
+    hook.act(|point, packet| {
+        if point == "output" {
+            packet.set_dst_port(9999);
+            packet.set_tos(0x10);
+        }
+        Verdict::Accept
+    });
+    let socket = router.stack.udp_bind(Local::Port(53), UdpOptions::default()).unwrap();
+    let several = Datagram { segment_size: Some(1000), ..Datagram::to(addr("10.0.0.2:4000"), Bytes::from(vec![7u8; 3500])) };
+    socket.try_send(&[several, Datagram::to(addr("[fd00::2]:4000"), Bytes::from_static(b"small"))]).unwrap();
+    let sent = router.sent(&router.near);
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].partial && sent[0].gso.is_some() && sent[1].partial);
+    // Reading the packets finishes their checksums as the device would, and checks them.
+    assert_eq!(sent[0].parse().transport, Transport::Udp(53, 9999, vec![7u8; 3500]));
+    assert_eq!((sent[1].parse().transport, sent[1].parse().tos), (Transport::Udp(53, 9999, b"small".to_vec()), 0x10));
 }

@@ -1,4 +1,5 @@
-//! Packets for other hosts are passed on (RFC 1812, section 5; RFC 8200).
+//! Packets for other hosts are passed on (RFC 1812, section 5; RFC 8200), and the hooks of
+//! the application are run over packets on their way in.
 
 use std::net::IpAddr;
 
@@ -7,6 +8,7 @@ use smallvec::SmallVec;
 use xtun_wire::checksum::Sum;
 use xtun_wire::{Checksum, Gso, GsoKind};
 
+use super::hook::{self, Hook, Point, Verdict};
 use super::icmp::{self, Problem};
 use super::{Arrival, Context, Local, Origin, Packet, Path, enqueue, route};
 use crate::address::is_link_local_v6;
@@ -16,20 +18,69 @@ use crate::stack::Iface;
 use crate::stats::DropReason;
 use crate::wire::{ipv4, ipv6};
 
-/// Where the transport header of the packet in `data` starts and what protocol it is;
-/// `None` for a packet whose headers cannot be walked.
-fn layout(data: &[u8]) -> Option<(usize, u8)> {
-    match data.first()? >> 4 {
-        4 => {
-            let header = ipv4::Header::parse(data, false).ok()?;
-            Some((header.header_len, header.protocol))
+/// What the hooks made of a packet.
+pub(super) enum Hooked {
+    /// It goes on as it is.
+    Accept,
+    /// It is gone: dropped, or taken by a hook.
+    Gone,
+    /// It goes on with other headers: the whole packet as it is now.
+    Changed(Vec<u8>),
+}
+
+fn call(hook: &dyn Hook, point: Point, packet: &mut hook::Packet<'_>) -> Verdict {
+    match point {
+        Point::Prerouting => hook.prerouting(packet),
+        Point::Input => hook.input(packet),
+        Point::Forward => hook.forward(packet),
+        Point::Output => hook.output(packet),
+        Point::Postrouting => hook.postrouting(packet),
+    }
+}
+
+/// Runs the hooks of the stack at `points`, one point after the other, over a packet in
+/// pieces: `head` holds its headers, which the hooks may change. Returns whether the packet
+/// goes on.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run(context: &mut Context<'_>, points: &[Point], head: &mut SmallVec<[u8; 128]>, rest: &[&[u8]], layout: (usize, u8, bool), checksum: Checksum, arrived: Option<u32>, leaves: Option<u32>) -> (bool, bool) {
+    let config = context.config.clone();
+    let mut view = hook::Packet::new(head, rest, layout.0, layout.1, layout.2, checksum, arrived, leaves);
+    for point in points {
+        for hook in &config.hooks {
+            match call(hook.as_ref(), *point, &mut view) {
+                Verdict::Accept => {}
+                Verdict::Drop => {
+                    context.dropped(DropReason::Filtered);
+                    return (false, view.changed());
+                }
+                Verdict::Taken => return (false, view.changed()),
+            }
         }
-        6 => {
-            let header = ipv6::Header::parse(data).ok()?;
-            let upper = ipv6::walk(data, &header).ok()?;
-            Some((upper.offset, upper.protocol))
+    }
+    (true, view.changed())
+}
+
+/// Runs the hooks at `points` over a packet that arrived on the interface `arrived`. With
+/// `hop`, they see it with one hop taken off, as it leaves; a packet they change is handed
+/// back with the hop taken off.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hooks_in(context: &mut Context<'_>, points: &[Point], data: &[u8], checksum: Checksum, arrived: u32, leaves: Option<u32>, hop: bool) -> Hooked {
+    let Some(layout) = hook::layout(data) else { return Hooked::Accept };
+    let cut = hook::head_len(layout.0, data.len());
+    let mut head: SmallVec<[u8; 128]> = SmallVec::from_slice(&data[..cut]);
+    if hop {
+        take_hop(&mut head);
+    }
+    let rest = [&data[cut..]];
+    match run(context, points, &mut head, &rest, layout, checksum, Some(arrived), leaves) {
+        (false, _) => Hooked::Gone,
+        (true, false) => Hooked::Accept,
+        (true, true) => {
+            let mut whole = Vec::with_capacity(data.len());
+            whole.extend_from_slice(&head);
+            whole.extend_from_slice(&data[cut..]);
+            Hooked::Changed(whole)
         }
-        _ => None,
     }
 }
 
@@ -86,17 +137,19 @@ fn take_hop(header: &mut [u8]) {
     }
 }
 
-/// Hands a packet for another host, which fits the way out, to its next hop, with the hop it
-/// makes taken off.
+/// Hands a packet for another host, which fits the way out, to its next hop. With `hop`, the
+/// hop it makes is still to be taken off `data`; without, the hooks have taken it off.
 #[allow(clippy::too_many_arguments)]
-fn pass(context: &mut Context<'_>, path: &Path, port: usize, sender: Sender, data: &[u8], origin: Origin<'_>, checksum: Checksum, gso: Option<Gso>) {
+fn pass(context: &mut Context<'_>, path: &Path, port: usize, sender: Sender, data: &[u8], origin: Origin<'_>, checksum: Checksum, gso: Option<Gso>, hop: bool) {
     let out = &path.interface;
     let link = out.link_len();
     let v6 = data[0] >> 4 == 6;
     let header = if v6 { ipv6::HEADER_LEN } else { usize::from(data[0] & 0x0f) * 4 };
     let mut head: SmallVec<[u8; 128]> = SmallVec::from_elem(0, link);
     head.extend_from_slice(&data[..header]);
-    take_hop(&mut head[link..]);
+    if hop {
+        take_hop(&mut head[link..]);
+    }
     let (body, checksum) = match checksum {
         Checksum::Partial { start, offset } if out.offload.checksum => (keep(context, origin, &data[header..]), Checksum::Partial { start: start + link as u16, offset }),
         // The device does not finish checksums: the stack does, over the packet in one
@@ -115,8 +168,10 @@ fn pass(context: &mut Context<'_>, path: &Path, port: usize, sender: Sender, dat
     enqueue(context, path, port, false, sender, None, Queued { head, body, checksum, gso, charge: 0, owner: None });
 }
 
-/// Passes an IPv4 packet on in fragments of `mtu` bytes at most (RFC 791, section 3.2).
-fn pass_in_fragments(context: &mut Context<'_>, path: &Path, port: usize, sender: Sender, data: &[u8], mtu: usize) {
+/// Passes an IPv4 packet on in fragments of `mtu` bytes at most (RFC 791, section 3.2); `hop`
+/// is that of [`pass`].
+#[allow(clippy::too_many_arguments)]
+fn pass_in_fragments(context: &mut Context<'_>, path: &Path, port: usize, sender: Sender, data: &[u8], mtu: usize, hop: bool) {
     let Ok(original) = ipv4::Header::parse(data, false) else { return context.dropped(DropReason::IpHeader) };
     let options = &data[ipv4::HEADER_LEN..original.header_len];
     let payload = &data[original.header_len..];
@@ -137,7 +192,7 @@ fn pass_in_fragments(context: &mut Context<'_>, path: &Path, port: usize, sender
         let mut fragment = vec![0u8; header.header_len];
         header.emit(options, &mut fragment);
         fragment.extend_from_slice(&payload[at..at + len]);
-        pass(context, path, port, sender, &fragment, Origin::Lent, Checksum::Valid, None);
+        pass(context, path, port, sender, &fragment, Origin::Lent, Checksum::Valid, None, hop);
         at += len;
     }
 }
@@ -149,7 +204,7 @@ pub(super) fn forward(context: &mut Context<'_>, arrival: Arrival<'_>, data: &[u
     if !iface.forwarding {
         return context.dropped(DropReason::NotLocal);
     }
-    let Some((offset, protocol)) = layout(data) else { return context.dropped(DropReason::ExtensionHeader) };
+    let Some((offset, protocol, _)) = hook::layout(data) else { return context.dropped(DropReason::ExtensionHeader) };
     let v6 = data[0] >> 4 == 6;
     let (src, dst, tos, hops): (IpAddr, IpAddr, u8, u8) = if v6 {
         let header = ipv6::Header::parse(data).expect("the header was read before");
@@ -182,6 +237,7 @@ pub(super) fn forward(context: &mut Context<'_>, arrival: Arrival<'_>, data: &[u
         gso: arrival.gso,
         local: Local::Unicast,
         link_src: arrival.link_src,
+        hooked: arrival.hooked,
     };
     if hops <= 1 {
         context.dropped(DropReason::HopLimit);
@@ -192,6 +248,22 @@ pub(super) fn forward(context: &mut Context<'_>, arrival: Arrival<'_>, data: &[u
         context.dropped(DropReason::NoRoute);
         return icmp::error(context, &packet, Problem::Network);
     };
+    // The hooks see the packet as it leaves, with the hop it makes taken off, as netfilter
+    // shows it; the hops a hook gives it are the hops it leaves with. A hook that changes the
+    // packet makes it a packet of its own, whose hop is taken off already.
+    let changed;
+    let (data, origin, hop) = if config.hooks.is_empty() {
+        (data, arrival.origin, true)
+    } else {
+        match hooks_in(context, &[Point::Forward, Point::Postrouting], data, arrival.checksum, iface.id, Some(path.interface.id), true) {
+            Hooked::Accept => (data, arrival.origin, true),
+            Hooked::Gone => return,
+            Hooked::Changed(bytes) => {
+                changed = Bytes::from(bytes);
+                (&changed[..], Origin::Handed { bytes: &changed, memory: changed.len() }, false)
+            }
+        }
+    };
     let sender = Sender::Other { told: icmp::answers(&packet, Problem::Host) };
     let mtu = path.mtu();
     match arrival.gso {
@@ -199,7 +271,7 @@ pub(super) fn forward(context: &mut Context<'_>, arrival: Arrival<'_>, data: &[u
             // An IPv4 packet that may be cut is cut; the sender of any other is told what
             // the way out takes.
             if !v6 && data[6] & 0x40 == 0 && !matches!(arrival.checksum, Checksum::Partial { .. }) {
-                return pass_in_fragments(context, &path, arrival.port, sender, data, mtu);
+                return pass_in_fragments(context, &path, arrival.port, sender, data, mtu, hop);
             }
             context.dropped(DropReason::TooBig);
             icmp::error(context, &packet, Problem::TooBig(mtu as u32))
@@ -214,10 +286,10 @@ pub(super) fn forward(context: &mut Context<'_>, arrival: Arrival<'_>, data: &[u
             let Ok(mut frame) = xtun_wire::Frame::new(&mut copy, arrival.checksum, Some(gso)) else { return context.dropped(DropReason::TransportHeader) };
             let mut segments = frame.segments();
             while let Some(segment) = segments.next() {
-                pass(context, &path, arrival.port, sender, segment.data(), Origin::Lent, segment.checksum(), None);
+                pass(context, &path, arrival.port, sender, segment.data(), Origin::Lent, segment.checksum(), None, hop);
             }
         }
-        gso => pass(context, &path, arrival.port, sender, data, arrival.origin, arrival.checksum, gso),
+        gso => pass(context, &path, arrival.port, sender, data, origin, arrival.checksum, gso, hop),
     }
 }
 

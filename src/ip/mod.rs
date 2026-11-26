@@ -2,6 +2,7 @@
 //! with the header and the route they need.
 
 mod forward;
+pub mod hook;
 pub(crate) mod icmp;
 pub(crate) mod reassembly;
 pub mod route;
@@ -83,7 +84,7 @@ impl<'s> Context<'s> {
         while let Some(packet) = self.looped.pop_front() {
             let loopback = self.config.loopback().clone();
             let origin = Origin::Handed { bytes: &packet.bytes, memory: packet.memory };
-            let arrival = Arrival { iface: &loopback, port: 0, origin, checksum: packet.checksum, gso: packet.gso, link_src: None, reassembled: false };
+            let arrival = Arrival { iface: &loopback, port: 0, origin, checksum: packet.checksum, gso: packet.gso, link_src: None, hooked: 0 };
             let mut batch = Batch::new();
             input_packet(&mut self, arrival, &packet.bytes, &mut batch);
             batch.run(&mut self);
@@ -138,6 +139,8 @@ pub(crate) struct Packet<'a> {
     pub local: Local,
     /// The hardware address the frame came from, on an Ethernet interface.
     pub link_src: Option<ethernet::Address>,
+    /// How many of the points on the way in the hooks have seen the packet at.
+    hooked: u8,
 }
 
 impl<'a> Packet<'a> {
@@ -198,7 +201,7 @@ pub(crate) fn input_frame<'f>(context: &mut Context<'_>, iface: &'f Arc<Iface>, 
     };
     iface.state.counters.received(data.len());
     context.inner.stats.total.received(data.len());
-    let arrival = Arrival { iface, port, origin, checksum: frame.checksum, gso: frame.gso, link_src: None, reassembled: false };
+    let arrival = Arrival { iface, port, origin, checksum: frame.checksum, gso: frame.gso, link_src: None, hooked: 0 };
     if iface.link_address().is_none() {
         return input_packet(context, arrival, data, batch);
     }
@@ -217,8 +220,39 @@ struct Arrival<'f> {
     checksum: Checksum,
     gso: Option<Gso>,
     link_src: Option<ethernet::Address>,
-    /// Whether the packet was put together from fragments, whose arrival was counted.
-    reassembled: bool,
+    /// How many of the points on the way in the hooks have seen the packet at: a packet
+    /// that a hook has changed comes in anew, and is not shown to the same hooks again.
+    hooked: u8,
+}
+
+/// A packet that a hook has changed comes in anew, in memory of its own.
+fn come_in_again(context: &mut Context<'_>, arrival: Arrival<'_>, hooked: u8, whole: Vec<u8>) {
+    let bytes = Bytes::from(whole);
+    let origin = Origin::Handed { bytes: &bytes, memory: bytes.len() };
+    let mut batch = Batch::new();
+    input_packet(context, Arrival { origin, hooked, ..arrival }, &bytes, &mut batch);
+    batch.run(context);
+}
+
+/// Shows a packet that has arrived to the hooks at `point`, unless they have seen it there.
+/// Returns whether the packet goes on as it is: one that a hook dropped, took or changed
+/// does not.
+fn hooks_in(context: &mut Context<'_>, arrival: Arrival<'_>, point: hook::Point, data: &[u8]) -> bool {
+    let seen = match point {
+        hook::Point::Prerouting => 1,
+        _ => 2,
+    };
+    if context.config.hooks.is_empty() || arrival.hooked >= seen {
+        return true;
+    }
+    match forward::hooks_in(context, &[point], data, arrival.checksum, arrival.iface.id, None, false) {
+        forward::Hooked::Accept => true,
+        forward::Hooked::Gone => false,
+        forward::Hooked::Changed(whole) => {
+            come_in_again(context, arrival, seen, whole);
+            false
+        }
+    }
 }
 
 /// Takes an IP packet. What it holds for TCP goes into `batch`.
@@ -238,7 +272,7 @@ fn header_error(error: wire::Error) -> DropReason {
 }
 
 fn input_v4<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8], batch: &mut Batch<'f>) {
-    let Arrival { iface, port, origin, checksum, gso, link_src, reassembled } = arrival;
+    let Arrival { iface, port, origin, checksum, gso, link_src, hooked } = arrival;
     // Packets of the stack to itself were never on a wire.
     let header = match ipv4::Header::parse(data, !iface.is_loopback()) {
         Ok(header) => header,
@@ -250,9 +284,13 @@ fn input_v4<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8],
     if header.source_route {
         return context.dropped(DropReason::SourceRoute);
     }
-    // A packet that was put together from fragments has been counted when they arrived.
-    if !reassembled {
+    // A packet that was put together from fragments, or that a hook changed, has been
+    // counted when it arrived.
+    if hooked == 0 {
         context.inner.stats.ip.received.fetch_add(1, Ordering::Relaxed);
+    }
+    if !hooks_in(context, arrival, hook::Point::Prerouting, &data[..header.total_len]) {
+        return;
     }
     let Some(local) = classify(&context.config, iface, IpAddr::V4(header.dst)) else {
         return forward::forward(context, arrival, &data[..header.total_len]);
@@ -272,6 +310,7 @@ fn input_v4<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8],
         gso,
         local,
         link_src,
+        hooked,
     };
     if header.is_fragment() {
         let payload = packet.payload();
@@ -319,7 +358,8 @@ fn fragment_in(context: &mut Context<'_>, packet: &Packet<'_>, key: reassembly::
             // device checked those of the fragments at most.
             let bytes = Bytes::from(whole);
             let origin = Origin::Handed { bytes: &bytes, memory: bytes.len() };
-            let arrival = Arrival { iface: packet.iface, port: packet.port, origin, checksum: Checksum::Unverified, gso: None, link_src: packet.link_src, reassembled: true };
+            // The hooks before the routing decision have seen its fragments.
+            let arrival = Arrival { iface: packet.iface, port: packet.port, origin, checksum: Checksum::Unverified, gso: None, link_src: packet.link_src, hooked: 1 };
             let mut batch = Batch::new();
             input_packet(context, arrival, &bytes, &mut batch);
             batch.run(context);
@@ -349,7 +389,7 @@ pub(crate) fn expire_fragments(context: &mut Context<'_>) {
 }
 
 fn input_v6<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8], batch: &mut Batch<'f>) {
-    let Arrival { iface, port, origin, checksum, gso, link_src, reassembled } = arrival;
+    let Arrival { iface, port, origin, checksum, gso, link_src, hooked } = arrival;
     let header = match ipv6::Header::parse(data) {
         Ok(header) => header,
         Err(error) => return context.dropped(header_error(error)),
@@ -358,8 +398,11 @@ fn input_v6<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8],
         return context.dropped(DropReason::IpSource);
     }
     let data = &data[..header.total_len()];
-    if !reassembled {
+    if hooked == 0 {
         context.inner.stats.ip.received.fetch_add(1, Ordering::Relaxed);
+    }
+    if !hooks_in(context, arrival, hook::Point::Prerouting, data) {
+        return;
     }
     let Some(local) = classify(&context.config, iface, IpAddr::V6(header.dst)) else {
         return forward::forward(context, arrival, data);
@@ -379,6 +422,7 @@ fn input_v6<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8],
         gso,
         local,
         link_src,
+        hooked,
     };
     let upper = match ipv6::walk(data, &header) {
         Ok(upper) => upper,
@@ -443,6 +487,12 @@ fn classify(config: &Config, iface: &Iface, dst: IpAddr) -> Option<Local> {
 
 /// Hands a packet for the stack to what takes its protocol.
 fn deliver<'f>(context: &mut Context<'_>, packet: &Packet<'f>, batch: &mut Batch<'f>) {
+    if !context.config.hooks.is_empty() {
+        let arrival = Arrival { iface: packet.iface, port: packet.port, origin: packet.origin, checksum: packet.checksum, gso: packet.gso, link_src: packet.link_src, hooked: packet.hooked };
+        if !hooks_in(context, arrival, hook::Point::Input, packet.data) {
+            return;
+        }
+    }
     context.inner.stats.ip.delivered.fetch_add(1, Ordering::Relaxed);
     // Raw sockets get a copy of whatever arrives with their protocol.
     let taken = raw::input(context, packet);
@@ -687,8 +737,56 @@ fn complete_checksum(head: &mut [u8], body: &[Bytes], start: usize, offset: usiz
     head[at..at + 2].copy_from_slice(&sum.checksum().to_be_bytes());
 }
 
+/// Shows a packet the stack is about to send to the hooks. Returns nothing for a packet that
+/// a hook dropped or took, and the path with another source address where a hook changed
+/// that. What a hook changed otherwise is in `egress`.
+fn hooks_out(context: &mut Context<'_>, path: &Path, egress: &mut Egress) -> Option<Option<Path>> {
+    let ip_len = header_len(egress.dst) + if egress.router_alert && egress.dst.is_ipv4() { ipv4::ROUTER_ALERT.len() } else { 0 };
+    let mut head: SmallVec<[u8; 128]> = SmallVec::from_elem(0, ip_len);
+    emit_header(context.inner, path, egress, egress.header.len() + egress.body_len(), &mut head);
+    head.extend_from_slice(&egress.header);
+    let rest: SmallVec<[&[u8]; 4]> = egress.body.iter().map(|piece| &piece[..]).collect();
+    let points = [hook::Point::Output, hook::Point::Postrouting];
+    let (goes, changed) = forward::run(context, &points, &mut head, &rest, (ip_len, egress.protocol, true), egress.checksum, None, Some(path.interface.id));
+    drop(rest);
+    if !goes {
+        return None;
+    }
+    if !changed {
+        return Some(None);
+    }
+    // What the hooks wrote into the headers is what goes out.
+    let (src, dst, tos, hops): (IpAddr, IpAddr, u8, u8) = if head[0] >> 4 == 6 {
+        let address = |at: usize| IpAddr::from(<[u8; 16]>::try_from(&head[at..at + 16]).expect("sixteen bytes"));
+        (address(8), address(24), (head[0] << 4) | (head[1] >> 4), head[7])
+    } else {
+        let address = |at: usize| IpAddr::from(<[u8; 4]>::try_from(&head[at..at + 4]).expect("four bytes"));
+        (address(12), address(16), head[1], head[8])
+    };
+    egress.dst = dst;
+    egress.tos = tos;
+    egress.hop_limit = Some(hops);
+    egress.header = SmallVec::from_slice(&head[ip_len..]);
+    Some(Some(Path { src, ..path.clone() }))
+}
+
 /// Sends a transport payload on its way along `path`.
 pub(crate) fn send(context: &mut Context<'_>, path: &Path, mut egress: Egress) -> Result<()> {
+    // The hooks see the packet first; where one has changed its source, the packet goes
+    // the same way from that address.
+    let rewritten;
+    let path = if context.config.hooks.is_empty() {
+        path
+    } else {
+        match hooks_out(context, path, &mut egress) {
+            None => return Ok(()),
+            Some(None) => path,
+            Some(Some(other)) => {
+                rewritten = other;
+                &rewritten
+            }
+        }
+    };
     context.inner.stats.ip.sent.fetch_add(1, Ordering::Relaxed);
     let iface = &path.interface;
     // An IPv4 header that has routers look into the packet carries an option for that.

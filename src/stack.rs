@@ -12,6 +12,7 @@ use hashbrown::HashMap;
 use crate::address::Prefix;
 use crate::buffer::{Memory, Pool};
 use crate::error::{Error, Result};
+use crate::ip::hook::Hook;
 use crate::ip::icmp::Limiter;
 use crate::ip::reassembly::Reassembly;
 use crate::ip::route::{Hop, Routes};
@@ -263,6 +264,8 @@ pub(crate) struct Config {
     pub local: HashMap<IpAddr, u32, Key>,
     /// The broadcast addresses of the IPv4 prefixes of interfaces.
     pub broadcasts: Vec<(Ipv4Addr, u32)>,
+    /// The hooks of the application, in the order they are called in.
+    pub hooks: Vec<Arc<dyn Hook>>,
 }
 
 impl Config {
@@ -290,7 +293,7 @@ impl Config {
             state,
         };
         let mut config =
-            Config { version: 0, interfaces: vec![Some(Arc::new(loopback))], explicit: Vec::new(), learned: Vec::new(), routes: Routes::default(), local: HashMap::with_hasher(keys.tables), broadcasts: Vec::new() };
+            Config { version: 0, interfaces: vec![Some(Arc::new(loopback))], explicit: Vec::new(), learned: Vec::new(), routes: Routes::default(), local: HashMap::with_hasher(keys.tables), broadcasts: Vec::new(), hooks: Vec::new() };
         config.derive();
         config
     }
@@ -749,6 +752,17 @@ impl Stack {
             config.explicit.retain(|(existing, _)| *existing != prefix);
             if config.explicit.len() == before { Err(Error::InvalidInput) } else { Ok(()) }
         })
+    }
+
+    /// Sets the hooks of the stack, in place of those it had: code of the application that
+    /// looks at every packet at five points of its way and may change, drop or take it.
+    /// They are called in the order they are given in. A stack without hooks does nothing
+    /// for them.
+    pub fn set_hooks(&self, hooks: Vec<Arc<dyn Hook>>) {
+        let _ = self.inner.update(|config| {
+            config.hooks = hooks;
+            Ok(())
+        });
     }
 
     /// The loopback interface, which every stack has: `127.0.0.1/8` and `::1`.

@@ -59,6 +59,8 @@ reasons! {
     MemoryLimit,
     /// The receive buffer of the connection or socket is full.
     ReceiveBuffer,
+    /// A hook dropped the packet.
+    Filtered,
     /// The ICMP message is one the stack does not act on.
     IcmpIgnored,
     /// The ICMP error is about nothing the stack sent.
