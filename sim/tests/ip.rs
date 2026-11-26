@@ -63,8 +63,17 @@ fn a_frame_that_was_handed_over_is_answered_from_its_own_memory() {
 #[test]
 fn a_frame_that_was_lent_is_answered_from_a_copy() {
     let mut script = Script::new();
+    let request = echo_request(Script::peer_v4(), Script::local_v4(), 1, 1, &[7u8; 3000]);
+    // The interface takes packets of up to 1500 bytes; this one arrives over the limit of what
+    // it sends, so the reply leaves in fragments.
+    script.inject(&request);
+    let mut sizes = Vec::new();
+    while let Some((_, fragment)) = script.next_sent() {
+        sizes.push(fragment.bytes.len());
+    }
+    assert_eq!((sizes, drops(&script, DropReason::TooBig)), (vec![1500, 1500, 68], 0));
     script.interface.set_mtu(9000).unwrap();
-    script.inject(&echo_request(Script::peer_v4(), Script::local_v4(), 1, 1, &[7u8; 3000]));
+    script.inject(&request);
     let sent = script.next_sent().unwrap().1;
     assert_eq!(sent.pieces, 2, "3000 bytes fill a block of 2 KiB and part of another");
     let Transport::Icmpv4(_, data) = sent.parse().transport else { panic!() };

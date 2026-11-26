@@ -1,0 +1,33 @@
+//! The answers of the stack to echo requests.
+
+use tcpip::wire::{icmpv4, icmpv6, protocol};
+use tcpip_sim::Script;
+use tcpip_sim::packet::{self, Ip, Transport, echo_request};
+
+#[test]
+fn an_echo_request_that_arrives_in_fragments_is_answered_in_fragments() {
+    for (peer, local) in [(Script::peer_v4(), Script::local_v4()), (Script::peer_v6(), Script::local_v6())] {
+        let mut script = Script::new();
+        let data: Vec<u8> = (0..3000u32).map(|index| (index * 7) as u8).collect();
+        for piece in packet::fragments(&echo_request(peer, local, 3, 4, &data), 1024, 6) {
+            script.inject(&piece);
+        }
+        // Three packets, which make the reply with the data of the request.
+        let mut answer = Vec::new();
+        let mut count = 0;
+        while let Some((_, sent)) = script.next_sent() {
+            assert!(sent.bytes.len() <= 1500);
+            let headers = if peer.is_ipv4() { 20 } else { 48 };
+            answer.extend_from_slice(&sent.bytes[headers..]);
+            count += 1;
+        }
+        assert_eq!(count, 3);
+        let whole = Ip::new(local, peer, if peer.is_ipv4() { protocol::ICMP } else { protocol::ICMPV6 }).build(&answer);
+        match packet::parse(&whole).transport {
+            Transport::Icmpv4(message, echoed) => assert!(message == icmpv4::Message::EchoReply { id: 3, seq: 4 } && echoed == data),
+            Transport::Icmpv6(message, echoed) => assert!(message == icmpv6::Message::EchoReply { id: 3, seq: 4 } && echoed == data),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!((script.stack.memory_used(), script.stack.stats().dropped_total()), (0, 0));
+    }
+}

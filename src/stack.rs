@@ -13,6 +13,7 @@ use crate::address::Prefix;
 use crate::buffer::{Memory, Pool};
 use crate::error::{Error, Result};
 use crate::ip::icmp::Limiter;
+use crate::ip::reassembly::Reassembly;
 use crate::ip::route::{Hop, Routes};
 use crate::ip::{self, Context};
 use crate::port::{Port, PortState};
@@ -318,6 +319,8 @@ impl Builder {
                 resets: Mutex::new(ResetLimiter::new(now)),
                 fast_open: Mutex::new(fastopen::Cache::new(keys.tables)),
                 path_mtus: pmtu::Paths::new(keys.tables),
+                reassembly: Mutex::new(Reassembly::new(keys.tables)),
+                reassembly_next: AtomicU64::new(u64::MAX),
                 clock: self.clock,
                 keys,
             }),
@@ -356,6 +359,11 @@ pub(crate) struct Inner {
     pub fast_open: Mutex<fastopen::Cache>,
     /// What the stack remembers of the largest packets that paths take.
     pub path_mtus: pmtu::Paths,
+    /// The fragments that wait for the rest of their packets.
+    pub reassembly: Mutex<Reassembly>,
+    /// When the first of them runs out of time, in nanoseconds; the largest number while
+    /// none waits.
+    reassembly_next: AtomicU64,
     /// The connections that their applications have let go of and that have not ended yet,
     /// in the order they were let go of: where each lives.
     pub let_go: Mutex<BTreeMap<u64, (u32, ConnId)>>,
@@ -415,11 +423,24 @@ impl Inner {
         (self.keys.tables.hash_one(tuple) % self.shards.len() as u64) as usize
     }
 
-    /// The next identification for an IPv4 packet from `src` to `dst` that routers may
-    /// fragment: its lower half.
+    /// The next identification for a packet from `src` to `dst` that may be fragmented: its
+    /// lower half for an IPv4 packet, all of it for the fragment header of an IPv6 packet.
     pub fn fragment_id(&self, src: IpAddr, dst: IpAddr) -> u32 {
         let slot = self.keys.fragment.hash_one((src, dst)) as usize % IDENTIFICATIONS;
         self.identifications[slot].fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// When the first of the packets that wait for fragments runs out of time.
+    pub fn reassembly_deadline(&self) -> Option<Instant> {
+        match self.reassembly_next.load(Ordering::Acquire) {
+            u64::MAX => None,
+            nanos => Some(Instant::from_nanos(nanos)),
+        }
+    }
+
+    /// Notes when the first of the packets that wait for fragments runs out of time.
+    pub fn note_reassembly(&self, deadline: Option<Instant>) {
+        self.reassembly_next.store(deadline.map_or(u64::MAX, |deadline| deadline.as_nanos()), Ordering::Release);
     }
 }
 
@@ -528,7 +549,7 @@ impl Stack {
     /// The earliest moment at which the stack has something to do on its own, if there is one.
     /// The caller calls [`Stack::advance`] then.
     pub fn next_timer(&self) -> Option<Instant> {
-        self.inner.shards.iter().filter_map(ShardCell::next_timer).min()
+        self.inner.shards.iter().filter_map(ShardCell::next_timer).chain(self.inner.reassembly_deadline()).min()
     }
 
     /// Listens for connections to `local`.
@@ -566,6 +587,7 @@ impl Stack {
     pub fn advance(&self, now: Instant) {
         let mut context = Context::new(&self.inner, now);
         demux::expire(&mut context);
+        ip::expire_fragments(&mut context);
         context.finish();
     }
 

@@ -82,6 +82,8 @@ pub(crate) enum Problem {
     Port,
     /// A filter refused it.
     Prohibited,
+    /// Its fragments did not all arrive in time.
+    Reassembly,
     /// Its header is wrong: an ICMPv6 code and the byte that is wrong.
     Parameter { code: u8, pointer: u32 },
 }
@@ -121,6 +123,14 @@ pub(crate) fn answers(packet: &Packet<'_>, problem: Problem) -> bool {
     let to_many = matches!(packet.local, Local::Broadcast | Local::Multicast) || packet.dst.is_multicast();
     let excepted = packet.dst.is_ipv6() && matches!(problem, Problem::Parameter { code: ipv6::PROBLEM_OPTION, .. });
     !(to_many && !excepted) && answerable(packet) && !is_error(packet)
+}
+
+/// Tells `src` of `problem` with a packet it sent to `dst`, which arrived on the port `port`
+/// of its interface and of which `quote` is the beginning. The packet itself is gone: whoever
+/// kept its beginning has asked [`answers`] while it was there.
+pub(crate) fn error_quoted(context: &mut Context<'_>, src: IpAddr, dst: IpAddr, port: usize, quote: &[u8], problem: Problem) {
+    let about = About { src, dst, port, data: quote, protocol_at: 6 };
+    report(context, &about, problem);
 }
 
 /// The packet an error is about, as far as the error needs it.
@@ -189,13 +199,14 @@ fn report(context: &mut Context<'_>, packet: &About<'_>, problem: Problem) {
     let mut header = [0u8; 8];
     match (path.src, packet.src) {
         (IpAddr::V4(_), IpAddr::V4(_)) => {
-            use icmpv4::{Message, unreachable};
+            use icmpv4::{Message, time_exceeded, unreachable};
             let message = match problem {
                 Problem::Network => Message::DestinationUnreachable { code: unreachable::NETWORK, mtu: 0 },
                 Problem::Host => Message::DestinationUnreachable { code: unreachable::HOST, mtu: 0 },
                 Problem::Protocol => Message::DestinationUnreachable { code: unreachable::PROTOCOL, mtu: 0 },
                 Problem::Port => Message::DestinationUnreachable { code: unreachable::PORT, mtu: 0 },
                 Problem::Prohibited => Message::DestinationUnreachable { code: unreachable::ADMINISTRATIVELY_PROHIBITED, mtu: 0 },
+                Problem::Reassembly => Message::TimeExceeded { code: time_exceeded::REASSEMBLY },
                 Problem::Parameter { pointer, .. } => Message::ParameterProblem { code: 0, pointer: pointer.min(0xff) as u8 },
             };
             let quote = &packet.data[..packet.data.len().min(QUOTE_V4 - crate::wire::ipv4::HEADER_LEN - icmpv4::HEADER_LEN)];
@@ -204,12 +215,13 @@ fn report(context: &mut Context<'_>, packet: &About<'_>, problem: Problem) {
             egress.header.extend_from_slice(quote);
         }
         (IpAddr::V6(src), IpAddr::V6(dst)) => {
-            use icmpv6::{Message, unreachable};
+            use icmpv6::{Message, time_exceeded, unreachable};
             let message = match problem {
                 Problem::Network => Message::DestinationUnreachable { code: unreachable::NO_ROUTE },
                 Problem::Host => Message::DestinationUnreachable { code: unreachable::ADDRESS },
                 Problem::Port => Message::DestinationUnreachable { code: unreachable::PORT },
                 Problem::Prohibited => Message::DestinationUnreachable { code: unreachable::ADMINISTRATIVELY_PROHIBITED },
+                Problem::Reassembly => Message::TimeExceeded { code: time_exceeded::REASSEMBLY },
                 // Nothing takes the protocol: the next header that names it is the problem.
                 Problem::Protocol => Message::ParameterProblem { code: ipv6::PROBLEM_NEXT_HEADER, pointer: packet.protocol_at },
                 Problem::Parameter { code, pointer } => Message::ParameterProblem { code, pointer },
@@ -255,6 +267,8 @@ fn echo_reply(context: &mut Context<'_>, packet: &Packet<'_>, id: u16, seq: u16)
     };
     let mut egress = Egress::new(packet.src, packet.protocol);
     egress.port = packet.port;
+    // A request that arrived in fragments is answered in fragments.
+    egress.may_fragment = true;
     egress.mtu = context.inner.path_mtus.get(packet.src, context.now).unwrap_or(0);
     egress.body = packet.keep(context.inner, data);
     let config = context.config.clone();

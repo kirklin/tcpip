@@ -43,7 +43,7 @@ reasons! {
     NoSocket,
     /// No route leads to the destination.
     NoRoute,
-    /// The packet is larger than the link takes.
+    /// The packet is larger than the link takes and may not be fragmented.
     TooBig,
     /// The output queue of the port is full.
     QueueFull,
@@ -57,7 +57,8 @@ reasons! {
     IcmpUnmatched,
     /// Errors are sent no faster than the limit allows.
     IcmpRateLimit,
-    /// The packet is a fragment, which the stack does not put together.
+    /// The fragments of the packet overlap, exceed the largest packet, or did not all arrive
+    /// in time.
     Reassembly,
     /// The segment belongs to no connection.
     NoConnection,
@@ -147,10 +148,17 @@ pub(crate) struct TcpCounters {
 pub struct IpCounts {
     /// Packets that arrived with an IP header that is right.
     pub received: u64,
-    /// Of those, the ones that were for the stack and went to what takes their protocol.
+    /// Of those, the ones that were for the stack and went to what takes their protocol; a
+    /// packet that arrived in fragments counts once.
     pub delivered: u64,
     /// Packets the stack itself sent.
     pub sent: u64,
+    /// Fragments that arrived for the stack.
+    pub fragments_received: u64,
+    /// Packets that were put together from fragments.
+    pub reassembled: u64,
+    /// Fragments the stack cut its own packets into.
+    pub fragments_sent: u64,
 }
 
 /// The counters of the IP layer.
@@ -159,6 +167,9 @@ pub(crate) struct IpCounters {
     pub received: AtomicU64,
     pub delivered: AtomicU64,
     pub sent: AtomicU64,
+    pub fragments_received: AtomicU64,
+    pub reassembled: AtomicU64,
+    pub fragments_sent: AtomicU64,
 }
 
 /// What ICMP has counted, over IPv4 and IPv6 together.
@@ -238,6 +249,9 @@ impl Stats {
             received: read(&self.ip.received),
             delivered: read(&self.ip.delivered),
             sent: read(&self.ip.sent),
+            fragments_received: read(&self.ip.fragments_received),
+            reassembled: read(&self.ip.reassembled),
+            fragments_sent: read(&self.ip.fragments_sent),
         }
     }
 

@@ -6,7 +6,7 @@ use std::time::Duration;
 use tcpip::tcp::State;
 use tcpip::wire::tcp::Flags;
 use tcpip::{Interface, ListenOptions, Local, Stack, TcpOptions};
-use tcpip_sim::packet::{Ip, echo_request};
+use tcpip_sim::packet::{Ip, echo_request, fragments};
 use tcpip_sim::{Peer, Script, now};
 
 #[test]
@@ -43,8 +43,12 @@ fn the_connections_of_a_stack_can_be_listed() {
 #[test]
 fn every_layer_counts_what_passes_through_it() {
     let mut script = Script::new();
-    // An echo request, and a packet of a protocol that nothing takes.
-    script.inject(&echo_request(Script::peer_v4(), Script::local_v4(), 1, 1, b"data"));
+    // An echo request in three fragments, answered with a reply that leaves in two.
+    let question = echo_request(Script::peer_v4(), Script::local_v4(), 1, 1, &[1u8; 2500]);
+    for fragment in fragments(&question, 1024, 1) {
+        script.inject(&fragment);
+    }
+    // A packet of a protocol that nothing takes.
     script.inject(&Ip::new(Script::peer_v4(), Script::local_v4(), 99).build(b"nobody"));
     script.collect();
     while script.next_sent().is_some() {}
@@ -59,13 +63,13 @@ fn every_layer_counts_what_passes_through_it() {
     script.collect();
     let stats = script.stack.stats();
     let ip = stats.ip();
-    assert_eq!((ip.received, ip.delivered), (5, 5));
-    assert_eq!(ip.sent, 5, "an echo reply, an ICMP error, a SYN-ACK and two SYNs");
+    assert_eq!((ip.received, ip.fragments_received, ip.reassembled, ip.delivered), (7, 3, 1, 5));
+    assert_eq!((ip.fragments_sent, ip.sent), (2, 5), "a reply that left in two fragments, an ICMP error, a SYN-ACK and two SYNs");
     let icmp = stats.icmp();
     assert_eq!((icmp.received, icmp.echoes_answered, icmp.errors_sent, icmp.errors_received), (1, 1, 1, 0));
     let tcp = stats.tcp();
     assert_eq!((tcp.connections_accepted, tcp.connections_opened, tcp.resets_received, tcp.resets_sent, tcp.timeouts), (1, 1, 1, 0, 1));
-    assert_eq!(script.interface.traffic().rx_packets, 5);
+    assert_eq!(script.interface.traffic().rx_packets, 7);
 }
 
 #[test]

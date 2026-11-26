@@ -2,12 +2,13 @@
 //! with the header and the route they need.
 
 pub(crate) mod icmp;
+pub(crate) mod reassembly;
 pub mod route;
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::task::Waker;
 
 use bytes::Bytes;
@@ -16,6 +17,7 @@ use xtun_wire::checksum::Sum;
 use xtun_wire::{Checksum, Gso};
 
 use crate::address::{scope_v4, scope_v6, valid_source_v4, valid_source_v6};
+use crate::buffer::Pressure;
 use crate::error::{Error, Result};
 use crate::port::{Data, Owner, Queued, Received};
 use crate::stack::{Config, Iface, Inner};
@@ -76,7 +78,7 @@ impl<'s> Context<'s> {
         while let Some(packet) = self.looped.pop_front() {
             let loopback = self.config.loopback().clone();
             let origin = Origin::Handed { bytes: &packet.bytes, memory: packet.memory };
-            let arrival = Arrival { iface: &loopback, port: 0, origin, checksum: packet.checksum, gso: packet.gso };
+            let arrival = Arrival { iface: &loopback, port: 0, origin, checksum: packet.checksum, gso: packet.gso, reassembled: false };
             let mut batch = Batch::new();
             input_packet(&mut self, arrival, &packet.bytes, &mut batch);
             batch.run(&mut self);
@@ -174,7 +176,7 @@ pub(crate) fn input_frame<'f>(context: &mut Context<'_>, iface: &'f Arc<Iface>, 
     };
     iface.state.counters.received(data.len());
     context.inner.stats.total.received(data.len());
-    let arrival = Arrival { iface, port, origin, checksum: frame.checksum, gso: frame.gso };
+    let arrival = Arrival { iface, port, origin, checksum: frame.checksum, gso: frame.gso, reassembled: false };
     input_packet(context, arrival, data, batch);
 }
 
@@ -186,6 +188,8 @@ struct Arrival<'f> {
     origin: Origin<'f>,
     checksum: Checksum,
     gso: Option<Gso>,
+    /// Whether the packet was put together from fragments, whose arrival was counted.
+    reassembled: bool,
 }
 
 /// Takes an IP packet. What it holds for TCP goes into `batch`.
@@ -205,7 +209,7 @@ fn header_error(error: wire::Error) -> DropReason {
 }
 
 fn input_v4<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8], batch: &mut Batch<'f>) {
-    let Arrival { iface, port, origin, checksum, gso } = arrival;
+    let Arrival { iface, port, origin, checksum, gso, reassembled } = arrival;
     // Packets of the stack to itself were never on a wire.
     let header = match ipv4::Header::parse(data, !iface.is_loopback()) {
         Ok(header) => header,
@@ -217,7 +221,10 @@ fn input_v4<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8],
     if header.source_route {
         return context.dropped(DropReason::SourceRoute);
     }
-    context.inner.stats.ip.received.fetch_add(1, Ordering::Relaxed);
+    // A packet that was put together from fragments has been counted when they arrived.
+    if !reassembled {
+        context.inner.stats.ip.received.fetch_add(1, Ordering::Relaxed);
+    }
     let Some(local) = classify(&context.config, iface, IpAddr::V4(header.dst)) else {
         return context.dropped(DropReason::NotLocal);
     };
@@ -235,15 +242,83 @@ fn input_v4<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8],
         gso,
         local,
     };
-    // The stack does not put fragments together.
     if header.is_fragment() {
-        return context.dropped(DropReason::Reassembly);
+        let payload = packet.payload();
+        // Every fragment but the last carries whole units of eight bytes (RFC 791, section 3.2).
+        if header.more_fragments && !payload.len().is_multiple_of(8) {
+            return context.dropped(DropReason::Reassembly);
+        }
+        let key = reassembly::Key { src: packet.src, dst: packet.dst, protocol: header.protocol, id: u32::from(header.id) };
+        let fragment = reassembly::Fragment {
+            offset: header.fragment_offset,
+            more: header.more_fragments,
+            head: &packet.data[..header.header_len],
+            payload,
+            named_at: 0,
+            next: 0,
+            packet: packet.data,
+            arrived: (iface.id, port),
+            answerable: header.fragment_offset == 0 && icmp::answers(&packet, icmp::Problem::Reassembly),
+        };
+        return fragment_in(context, &packet, key, fragment);
     }
     deliver(context, &packet, batch);
 }
 
+/// Takes a fragment of a packet for the stack. When it is the last one that was missing, the
+/// whole packet comes in.
+fn fragment_in(context: &mut Context<'_>, packet: &Packet<'_>, key: reassembly::Key, fragment: reassembly::Fragment<'_>) {
+    let inner = context.inner;
+    inner.stats.ip.fragments_received.fetch_add(1, Ordering::Relaxed);
+    if inner.memory.pressure() == Pressure::Full {
+        return context.dropped(DropReason::MemoryLimit);
+    }
+    let outcome = {
+        let mut waiting = inner.reassembly.lock().unwrap_or_else(PoisonError::into_inner);
+        let outcome = waiting.add(&inner.memory, context.now, key, fragment);
+        inner.note_reassembly(waiting.next_deadline());
+        outcome
+    };
+    match outcome {
+        reassembly::Outcome::Kept => {}
+        reassembly::Outcome::Dropped(reason) => context.dropped(reason),
+        reassembly::Outcome::Whole(whole) => {
+            inner.stats.ip.reassembled.fetch_add(1, Ordering::Relaxed);
+            // The packet in memory of its own, with checksums that nobody has checked: the
+            // device checked those of the fragments at most.
+            let bytes = Bytes::from(whole);
+            let origin = Origin::Handed { bytes: &bytes, memory: bytes.len() };
+            let arrival = Arrival { iface: packet.iface, port: packet.port, origin, checksum: Checksum::Unverified, gso: None, reassembled: true };
+            let mut batch = Batch::new();
+            input_packet(context, arrival, &bytes, &mut batch);
+            batch.run(context);
+        }
+    }
+}
+
+/// Gives up the packets whose fragments did not all arrive by now, and tells their senders
+/// (RFC 792; RFC 4443, section 3.3).
+pub(crate) fn expire_fragments(context: &mut Context<'_>) {
+    let inner = context.inner;
+    if inner.reassembly_deadline().is_none_or(|deadline| deadline > context.now) {
+        return;
+    }
+    let mut expired = Vec::new();
+    {
+        let mut waiting = inner.reassembly.lock().unwrap_or_else(PoisonError::into_inner);
+        let given_up = waiting.expire(&inner.memory, context.now, &mut expired);
+        inner.note_reassembly(waiting.next_deadline());
+        for _ in 0..given_up {
+            context.dropped(DropReason::Reassembly);
+        }
+    }
+    for packet in expired {
+        icmp::error_quoted(context, packet.src, packet.dst, packet.arrived.1, &packet.quote, icmp::Problem::Reassembly);
+    }
+}
+
 fn input_v6<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8], batch: &mut Batch<'f>) {
-    let Arrival { iface, port, origin, checksum, gso } = arrival;
+    let Arrival { iface, port, origin, checksum, gso, reassembled } = arrival;
     let header = match ipv6::Header::parse(data) {
         Ok(header) => header,
         Err(error) => return context.dropped(header_error(error)),
@@ -252,7 +327,9 @@ fn input_v6<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8],
         return context.dropped(DropReason::IpSource);
     }
     let data = &data[..header.total_len()];
-    context.inner.stats.ip.received.fetch_add(1, Ordering::Relaxed);
+    if !reassembled {
+        context.inner.stats.ip.received.fetch_add(1, Ordering::Relaxed);
+    }
     let Some(local) = classify(&context.config, iface, IpAddr::V6(header.dst)) else {
         return context.dropped(DropReason::NotLocal);
     };
@@ -283,9 +360,33 @@ fn input_v6<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8],
     };
     packet.protocol = upper.protocol;
     packet.offset = upper.offset;
-    // The stack does not put fragments together.
-    if upper.fragment.is_some() {
-        return context.dropped(DropReason::Reassembly);
+    if let Some(fragment) = upper.fragment {
+        let payload = packet.payload();
+        let header_at = upper.offset - ipv6::FRAGMENT_LEN;
+        // Every fragment but the last carries whole units of eight bytes; the sender of one
+        // that does not is told that its length is wrong (RFC 8200, section 4.5).
+        if fragment.more && !payload.len().is_multiple_of(8) {
+            context.dropped(DropReason::Reassembly);
+            return icmp::error(context, &packet, icmp::Problem::Parameter { code: ipv6::PROBLEM_FIELD, pointer: 4 });
+        }
+        // So is the sender of one that would make the packet longer than a packet can be.
+        if header_at - ipv6::HEADER_LEN + fragment.offset + payload.len() > 65_535 {
+            context.dropped(DropReason::Reassembly);
+            return icmp::error(context, &packet, icmp::Problem::Parameter { code: ipv6::PROBLEM_FIELD, pointer: header_at as u32 + 2 });
+        }
+        let key = reassembly::Key { src: packet.src, dst: packet.dst, protocol: 0, id: fragment.id };
+        let fragment = reassembly::Fragment {
+            offset: fragment.offset,
+            more: fragment.more,
+            head: &data[..header_at],
+            payload,
+            named_at: upper.fragment_named_at,
+            next: fragment.next_header,
+            packet: data,
+            arrived: (iface.id, port),
+            answerable: fragment.offset == 0 && icmp::answers(&packet, icmp::Problem::Reassembly),
+        };
+        return fragment_in(context, &packet, key, fragment);
     }
     deliver(context, &packet, batch);
 }
@@ -408,6 +509,9 @@ pub(crate) struct Egress {
     pub hop_limit: Option<u8>,
     /// Whether routers on the way may cut an IPv4 packet into fragments.
     pub dont_fragment: bool,
+    /// Whether the stack cuts the payload into fragments when it is longer than the path
+    /// takes.
+    pub may_fragment: bool,
     /// The largest packet the path is known to take, if that is less than the interface
     /// takes; zero if nothing is known.
     pub mtu: usize,
@@ -442,6 +546,7 @@ impl Egress {
             tos: 0,
             hop_limit: None,
             dont_fragment: false,
+            may_fragment: false,
             mtu: 0,
             flow_label: 0,
             header: SmallVec::new(),
@@ -528,8 +633,11 @@ pub(crate) fn send(context: &mut Context<'_>, path: &Path, mut egress: Egress) -
     }
     let limit = if egress.mtu == 0 { path.mtu() } else { egress.mtu.min(path.mtu()) };
     if egress.gso.is_none() && total > limit {
-        context.dropped(DropReason::TooBig);
-        return Err(Error::MessageTooLong);
+        if !egress.may_fragment {
+            context.dropped(DropReason::TooBig);
+            return Err(Error::MessageTooLong);
+        }
+        return send_fragments(context, path, egress, limit);
     }
     let mut head: SmallVec<[u8; 128]> = SmallVec::from_elem(0, ip_len);
     emit_header(context.inner, path, &egress, transport_len + body_len, &mut head);
@@ -566,4 +674,77 @@ pub(crate) fn push(context: &mut Context<'_>, iface: &Iface, port: usize, counte
     if let Some(waker) = port.push(packet) {
         context.wakers.push(waker);
     }
+}
+
+/// Sends a transport payload that is longer than the path takes in fragments of `limit`
+/// bytes at most (RFC 791, section 3.2; RFC 8200, section 4.5).
+fn send_fragments(context: &mut Context<'_>, path: &Path, mut egress: Egress, limit: usize) -> Result<()> {
+    let iface = &path.interface;
+    let v6 = egress.dst.is_ipv6();
+    let headers = header_len(egress.dst) + if v6 { ipv6::FRAGMENT_LEN } else { 0 };
+    // Every fragment but the last carries whole units of eight bytes.
+    let room = limit.saturating_sub(headers) & !7;
+    if room == 0 {
+        context.dropped(DropReason::TooBig);
+        return Err(Error::MessageTooLong);
+    }
+    // The checksum covers the whole payload: it is finished before the payload is cut.
+    if let Checksum::Partial { start, offset } = egress.checksum {
+        complete_checksum(&mut egress.header, &egress.body, usize::from(start), usize::from(offset));
+    }
+    let transport_len = egress.header.len();
+    let total = transport_len + egress.body_len();
+    let id = context.inner.fragment_id(path.src, egress.dst);
+    // Where the next fragment starts: in the whole payload, and in the pieces of the body.
+    let (mut at, mut piece, mut within) = (0, 0, 0);
+    while at < total {
+        let len = room.min(total - at);
+        let more = at + len < total;
+        let mut head: SmallVec<[u8; 128]> = SmallVec::from_elem(0, headers);
+        match (path.src, egress.dst) {
+            (IpAddr::V4(src), IpAddr::V4(dst)) => {
+                let mut header = ipv4::Header::new(src, dst, egress.protocol, len);
+                header.tos = egress.tos;
+                header.ttl = egress.hop_limit.unwrap_or_else(|| path.hop_limit());
+                header.id = id as u16;
+                header.more_fragments = more;
+                header.fragment_offset = at;
+                header.emit(&[], &mut head);
+            }
+            (IpAddr::V6(src), IpAddr::V6(dst)) => {
+                let mut header = ipv6::Header::new(src, dst, protocol::FRAGMENT, ipv6::FRAGMENT_LEN + len);
+                header.traffic_class = egress.tos;
+                header.hop_limit = egress.hop_limit.unwrap_or_else(|| path.hop_limit());
+                header.flow_label = egress.flow_label;
+                header.emit(&mut head);
+                ipv6::Fragment { next_header: egress.protocol, offset: at, more, id }.emit(&mut head[ipv6::HEADER_LEN..]);
+            }
+            _ => unreachable!("a path has addresses of one family"),
+        }
+        let mut left = len;
+        if at < transport_len {
+            let part = left.min(transport_len - at);
+            head.extend_from_slice(&egress.header[at..at + part]);
+            left -= part;
+        }
+        let mut body: SmallVec<[Bytes; 2]> = SmallVec::new();
+        while left > 0 {
+            let bytes = &egress.body[piece];
+            let part = left.min(bytes.len() - within);
+            if part > 0 {
+                body.push(bytes.slice(within..within + part));
+            }
+            within += part;
+            left -= part;
+            if within == bytes.len() {
+                piece += 1;
+                within = 0;
+            }
+        }
+        let packet = Queued { head, body, checksum: Checksum::Valid, gso: None, charge: 0, owner: egress.owner.clone() };
+        context.inner.stats.ip.fragments_sent.fetch_add(1, Ordering::Relaxed);
+        push(context, iface, egress.port, egress.counted, packet);
+        at += len;
+    }
+    Ok(())
 }
