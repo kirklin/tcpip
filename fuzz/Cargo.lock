@@ -419,6 +419,7 @@ dependencies = [
  "libfuzzer-sys",
  "tcpip",
  "tcpip-sim",
+ "xtun-wire",
 ]
 
 [[package]]
