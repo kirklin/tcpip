@@ -26,6 +26,11 @@ smallvec = "1.15"
 tokio = { version = "1.54", features = ["time"], optional = true }
 xtun-wire = "0.1.0"
 
+# The locks and atomics of a build with `--cfg tcpip_shuttle`, whose threads shuttle runs
+# in schedules of its choosing.
+[target.'cfg(tcpip_shuttle)'.dependencies]
+shuttle = "0.9"
+
 [dev-dependencies]
 proptest = "1.12"
 tokio = { version = "1.54", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
@@ -36,3 +41,4 @@ required-features = ["tokio"]
 
 [lints.rust]
 missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tcpip_shuttle)'] }

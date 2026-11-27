@@ -15,5 +15,10 @@ xtun-wire = "0.1.0"
 pcap-file = "3"
 tcpip = { path = "..", default-features = false, features = ["pcap"] }
 
+# The scheduler of the tests that are built with `--cfg tcpip_shuttle`.
+[target.'cfg(tcpip_shuttle)'.dev-dependencies]
+shuttle = "0.9"
+
 [lints.rust]
 missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tcpip_shuttle)'] }
