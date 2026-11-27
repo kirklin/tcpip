@@ -1,7 +1,10 @@
 //! Two stacks, each driven by a task of its own on real time, with channels for a link:
 //! streams as tokio sees them.
 
+use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -18,17 +21,67 @@ struct ToChannel {
     channel: UnboundedSender<Vec<u8>>,
     lose: Option<u64>,
     sent: u64,
+    /// Who checks the order of what this end sends, and which of the ends it checks this is.
+    order: Option<(Arc<Order>, usize)>,
+}
+
+/// Watches the segments that several sending ends of a link put on it: on a link that loses
+/// nothing, every segment of a connection starts where the ones before it have ended, or
+/// before that when it is sent again.
+#[derive(Default)]
+struct Order {
+    /// For each pair of ports, where the segments so far have ended.
+    ends: Mutex<HashMap<(u16, u16), u32>>,
+    /// How many segments started beyond that.
+    gaps: AtomicU64,
+    /// How many packets each sending end carried.
+    carried: [AtomicU64; 8],
+}
+
+impl Order {
+    /// Sees an IPv4 packet on its way out of the sending end `from`.
+    fn see(&self, from: usize, packet: &[u8]) {
+        self.carried[from].fetch_add(1, Ordering::Relaxed);
+        let header = usize::from(packet[0] & 0x0f) * 4;
+        if packet[9] != 6 {
+            return;
+        }
+        let total = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+        let tcp = &packet[header..total];
+        let ports = (u16::from_be_bytes([tcp[0], tcp[1]]), u16::from_be_bytes([tcp[2], tcp[3]]));
+        let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+        // The sequence space a segment takes: its data, and one for each of SYN and FIN.
+        let len = tcp.len() - usize::from(tcp[12] >> 4) * 4 + usize::from(tcp[13] & 0x02 != 0) + usize::from(tcp[13] & 0x01 != 0);
+        if len == 0 {
+            return;
+        }
+        let end = seq.wrapping_add(len as u32);
+        let mut ends = self.ends.lock().unwrap();
+        match ends.get_mut(&ports) {
+            None => {
+                ends.insert(ports, end);
+            }
+            Some(so_far) => {
+                if (seq.wrapping_sub(*so_far) as i32) > 0 {
+                    self.gaps.fetch_add(1, Ordering::Relaxed);
+                }
+                if (end.wrapping_sub(*so_far) as i32) > 0 {
+                    *so_far = end;
+                }
+            }
+        }
+    }
 }
 
 impl Read for FromChannel {
-    fn poll_read(&mut self, cx: &mut Context<'_>, port: &Port, clock: &Clock) -> Poll<io::Result<()>> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, port: &Port, clock: &Clock) -> Poll<io::Result<usize>> {
         let mut packets = Vec::new();
         match self.0.poll_recv_many(cx, &mut packets, 64) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(0) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            Poll::Ready(_) => {
+            Poll::Ready(count) => {
                 port.input(clock.now(), packets.iter().map(|packet| Received::borrowed(packet)));
-                Poll::Ready(Ok(()))
+                Poll::Ready(Ok(count))
             }
         }
     }
@@ -48,6 +101,9 @@ impl Write for ToChannel {
             let mut bytes = packet.head.to_vec();
             for piece in packet.body {
                 bytes.extend_from_slice(piece);
+            }
+            if let Some((order, from)) = &self.order {
+                order.see(*from, &bytes);
             }
             self.channel.send(bytes).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
         }
@@ -72,9 +128,30 @@ fn pair(lose: Option<u64>) -> (Stack, Stack) {
     let (server, server_interface) = host(2);
     let (up, up_out) = unbounded_channel();
     let (down, down_out) = unbounded_channel();
-    tokio::spawn(tcpip::drive(client_interface.port(0), FromChannel(down_out), ToChannel { channel: up, lose, sent: 0 }));
-    tokio::spawn(tcpip::drive(server_interface.port(0), FromChannel(up_out), ToChannel { channel: down, lose, sent: 0 }));
+    tokio::spawn(tcpip::drive(client_interface.port(0), FromChannel(down_out), ToChannel { channel: up, lose, sent: 0, order: None }));
+    tokio::spawn(tcpip::drive(server_interface.port(0), FromChannel(up_out), ToChannel { channel: down, lose, sent: 0, order: None }));
     (client, server)
+}
+
+/// Two stacks joined by channels that lose nothing. The packets of each are written to its
+/// channel by four tasks at once: the one that drives its port, and three that only write.
+/// What they write is watched by the `Order` that is returned; the ends of the client are
+/// the first four it counts for, those of the server the last four.
+fn pair_with_writers() -> (Stack, Stack, Arc<Order>) {
+    let (client, client_interface) = host(1);
+    let (server, server_interface) = host(2);
+    let (up, up_out) = unbounded_channel();
+    let (down, down_out) = unbounded_channel();
+    let order = Arc::new(Order::default());
+    let ends = [(client_interface, down_out, up), (server_interface, up_out, down)];
+    for (side, (interface, from, to)) in ends.into_iter().enumerate() {
+        let end = |number: usize| ToChannel { channel: to.clone(), lose: None, sent: 0, order: Some((order.clone(), side * 4 + number)) };
+        for number in 1..4 {
+            tokio::spawn(tcpip::output(interface.port(0), end(number)));
+        }
+        tokio::spawn(tcpip::drive(interface.port(0), FromChannel(from), end(0)));
+    }
+    (client, server, order)
 }
 
 fn pattern(seed: u8, len: usize) -> Vec<u8> {
@@ -153,6 +230,44 @@ async fn many_streams_at_once() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn several_tasks_write_the_packets_of_a_port_in_order() {
+    let (client, server, order) = pair_with_writers();
+    echo(&server);
+    let mut tasks = Vec::new();
+    for index in 0..100u32 {
+        let client = client.clone();
+        tasks.push(tokio::spawn(async move {
+            let stream = client.tcp_connect(None, "10.9.0.2:7".parse().unwrap(), TcpOptions::default()).await.unwrap();
+            let (mut read, mut write) = stream.into_split();
+            let sent = pattern(index as u8, 300_000 + index as usize * 37);
+            let writing = {
+                let sent = sent.clone();
+                tokio::spawn(async move {
+                    write.write_all(&sent).await?;
+                    write.shutdown().await
+                })
+            };
+            let mut received = Vec::new();
+            read.read_to_end(&mut received).await.unwrap();
+            writing.await.unwrap().unwrap();
+            assert!(received == sent, "stream {index}");
+        }));
+    }
+    for task in tasks {
+        tokio::time::timeout(Duration::from_secs(120), task).await.expect("every stream finishes in time").unwrap();
+    }
+    // Both directions of a hundred connections were seen, and no segment of any of them
+    // reached its channel before one that the connection had sent earlier.
+    assert_eq!(order.ends.lock().unwrap().len(), 200);
+    assert_eq!(order.gaps.load(Ordering::Relaxed), 0, "segments left in another order than their connections sent them in");
+    // The packets did go through several tasks on each side.
+    let carried: Vec<u64> = order.carried.iter().map(|count| count.load(Ordering::Relaxed)).collect();
+    for side in carried.chunks(4) {
+        assert!(side.iter().filter(|count| **count > 0).count() > 1, "{carried:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timers_run_on_real_time() {
     // Every twentieth packet is lost: what is lost comes again when the timer of the
@@ -186,7 +301,7 @@ async fn a_timer_set_by_a_socket_call_wakes_the_driving_task() {
     interface.add_address("10.9.0.1/24".parse().unwrap()).unwrap();
     let (nowhere, mut swallowed) = unbounded_channel();
     let (_never, nothing) = unbounded_channel();
-    tokio::spawn(tcpip::drive(interface.port(0), FromChannel(nothing), ToChannel { channel: nowhere, lose: None, sent: 0 }));
+    tokio::spawn(tcpip::drive(interface.port(0), FromChannel(nothing), ToChannel { channel: nowhere, lose: None, sent: 0, order: None }));
     // Let the driving task go to sleep with no timer to wait for.
     tokio::time::sleep(Duration::from_millis(50)).await;
     let started = std::time::Instant::now();

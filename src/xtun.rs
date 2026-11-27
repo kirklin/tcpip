@@ -19,8 +19,9 @@ pub fn offload(device: &xtun::Device<impl Layer>) -> Offload {
 }
 
 impl<L: Layer> Read for Reader<L> {
-    fn poll_read(&mut self, cx: &mut Context<'_>, port: &Port, clock: &Clock) -> Poll<io::Result<()>> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, port: &Port, clock: &Clock) -> Poll<io::Result<usize>> {
         let mut batch = ready!(self.poll_recv(cx))?;
+        let count = batch.len();
         // A frame that has a block of memory to itself and would not fit a much smaller one
         // is taken with its block; the others stay in the batch and are copied.
         let frames = batch.frames().map(|frame| {
@@ -31,7 +32,7 @@ impl<L: Layer> Read for Reader<L> {
             }
         });
         port.input(clock.now(), frames);
-        Poll::Ready(Ok(()))
+        Poll::Ready(Ok(count))
     }
 }
 

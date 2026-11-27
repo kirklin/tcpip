@@ -393,6 +393,165 @@ fn packets_leave_in_batches_in_order() {
     assert_eq!(script.interface.traffic().tx_packets, 150);
 }
 
+/// An echo request to the stack from the host `10.0.0.<host>`.
+fn ask(host: u8, seq: u16) -> Vec<u8> {
+    echo_request(format!("10.0.0.{host}").parse().unwrap(), Script::local_v4(), 9, seq, b"")
+}
+
+/// Whom the answers of a batch go to, as the last byte of the address, and the sequence
+/// numbers they answer.
+fn answers(batch: &tcpip::Outgoing) -> Vec<(u8, u16)> {
+    batch.packets().iter().map(|packet| (packet.head[19], u16::from_be_bytes([packet.head[26], packet.head[27]]))).collect()
+}
+
+#[test]
+fn a_batch_holds_its_lanes_until_it_is_dropped() {
+    let script = Script::new();
+    let now = script.now();
+    // A hundred answers to one host wait in one lane.
+    let requests: Vec<Vec<u8>> = (0..100).map(|seq| ask(2, seq)).collect();
+    script.port.input(now, requests.iter().map(|request| Received::borrowed(request)));
+    let first = script.port.take(now).expect("packets wait");
+    assert_eq!(answers(&first), (0..64).map(|seq| (2, seq)).collect::<Vec<_>>());
+    assert_eq!(script.port.waiting(), 36);
+    // The rest waits behind the batch: nobody takes it before the device has the batch.
+    assert!(script.port.take(now).is_none());
+    // The answers to other hosts wait in other lanes, and are taken past the one that is
+    // held, in the order in which they came.
+    let requests: Vec<Vec<u8>> = (3..40).map(|host| ask(host, 1000 + u16::from(host))).collect();
+    script.port.input(now, requests.iter().map(|request| Received::borrowed(request)));
+    let second = script.port.take(now).expect("the answers to other hosts");
+    let others = answers(&second);
+    assert!(others.len() >= 30 && others.iter().all(|(host, _)| *host != 2), "{others:?}");
+    assert!(others.windows(2).all(|pair| pair[0].1 < pair[1].1), "{others:?}");
+    drop(second);
+    assert!(script.port.take(now).is_none(), "the lane of the first batch is still held");
+    assert_eq!(script.interface.traffic().tx_packets, others.len() as u64, "a batch that is dropped has gone to the device");
+    drop(first);
+    let third = script.port.take(now).expect("what waited behind the first batch");
+    let rest = answers(&third);
+    assert_eq!(rest.iter().filter(|(host, _)| *host == 2).map(|(_, seq)| *seq).collect::<Vec<_>>(), (64..100).collect::<Vec<_>>());
+    assert_eq!(others.len() + rest.len(), 37 + 36);
+    drop(third);
+    assert_eq!((script.port.waiting(), script.stack.memory_used()), (0, 0));
+    assert_eq!(script.interface.traffic().tx_packets, 137);
+}
+
+#[test]
+fn packets_of_many_lanes_leave_in_the_order_they_came() {
+    let script = Script::new();
+    let requests: Vec<Vec<u8>> = (0..60u16).map(|seq| ask(2 + (seq % 20) as u8, seq)).collect();
+    script.port.input(script.now(), requests.iter().map(|request| Received::borrowed(request)));
+    let batch = script.port.take(script.now()).expect("packets wait");
+    assert_eq!(answers(&batch), (0..60u16).map(|seq| (2 + (seq % 20) as u8, seq)).collect::<Vec<_>>());
+}
+
+/// A waker that counts how often it wakes.
+struct Woken(std::sync::atomic::AtomicUsize);
+
+impl std::task::Wake for Woken {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Woken {
+    fn new() -> (std::sync::Arc<Woken>, std::task::Waker) {
+        let woken = std::sync::Arc::new(Woken(std::sync::atomic::AtomicUsize::new(0)));
+        (woken.clone(), std::task::Waker::from(woken))
+    }
+
+    fn times(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn tasks_that_wait_for_packets_are_woken_one_at_a_time() {
+    let script = Script::new();
+    let now = script.now();
+    let input = |host: u8, seq: u16| script.port.input(now, [Received::borrowed(&ask(host, seq))]);
+    let ((a, waker_a), (b, waker_b)) = (Woken::new(), Woken::new());
+    let (mut cx_a, mut cx_b) = (std::task::Context::from_waker(&waker_a), std::task::Context::from_waker(&waker_b));
+    let (mut first, mut second) = (script.port.outlet(), script.port.outlet());
+    assert!(first.poll_ready(&mut cx_a).is_pending());
+    assert!(second.poll_ready(&mut cx_b).is_pending());
+    // A packet wakes the task that began to wait last, and no other.
+    input(2, 1);
+    assert_eq!((a.times(), b.times()), (0, 1));
+    // That task looks at the port from then on: what comes meanwhile is its own to find,
+    // in whatever lane it waits.
+    for host in 3..20 {
+        input(host, 1);
+    }
+    assert_eq!((a.times(), b.times()), (0, 1));
+    let batch = second.take(now).expect("the packets it was woken for");
+    assert_eq!(batch.len(), 18);
+    input(2, 2);
+    drop(batch);
+    assert_eq!((a.times(), b.times()), (0, 1));
+    // It turns to something else with a packet left: the other task is woken for it.
+    second.rest();
+    assert_eq!((a.times(), b.times()), (1, 1));
+    assert_eq!(first.take(now).expect("the packet that was left").len(), 1);
+    assert!(first.poll_ready(&mut cx_a).is_pending());
+    assert!(second.poll_ready(&mut cx_b).is_pending());
+    // A task that was woken and is gone before it took the packet leaves it to the next.
+    input(2, 3);
+    assert_eq!((a.times(), b.times()), (1, 2));
+    drop(second);
+    assert_eq!((a.times(), b.times()), (2, 2));
+    assert_eq!(first.take(now).expect("the packet the other was woken for").len(), 1);
+    assert!(first.poll_ready(&mut cx_a).is_pending());
+    assert_eq!(script.port.waiting(), 0);
+}
+
+#[test]
+fn a_task_leaves_packets_to_another_when_it_has_more_than_it_writes() {
+    let script = Script::new();
+    let now = script.now();
+    let ((a, waker_a), (b, waker_b)) = (Woken::new(), Woken::new());
+    let (mut cx_a, mut cx_b) = (std::task::Context::from_waker(&waker_a), std::task::Context::from_waker(&waker_b));
+    let (mut first, mut second, mut driver) = (script.port.outlet(), script.port.outlet(), script.port.outlet());
+    assert!(first.poll_ready(&mut cx_a).is_pending());
+    assert!(second.poll_ready(&mut cx_b).is_pending());
+    // A task that looks at the port finds what it brings in itself: nobody is woken.
+    driver.look();
+    assert!(!driver.hand_over(), "nothing waits");
+    let requests: Vec<Vec<u8>> = (0..128u16).map(|seq| ask(3 + (seq % 64) as u8, seq)).collect();
+    script.port.input(now, requests.iter().map(|request| Received::borrowed(request)));
+    assert_eq!((a.times(), b.times()), (0, 0));
+    // It leaves the packets to a task that waits, once: that task looks at the port from
+    // then on, and the first does not have to wake anyone when it rests.
+    assert!(driver.hand_over());
+    assert_eq!((a.times(), b.times()), (0, 1));
+    assert!(driver.hand_over());
+    driver.rest();
+    assert_eq!((a.times(), b.times()), (0, 1));
+    // The batch of the task that was woken does not hold everything that waits: one more
+    // task is woken for the rest, and takes it at the same time.
+    let batch = second.take(now).expect("the packets it was woken for");
+    assert_eq!((batch.len(), a.times()), (64, 1));
+    let rest = first.take(now).expect("what the batch had no room for");
+    let mut seqs: Vec<u16> = answers(&batch).into_iter().chain(answers(&rest)).map(|(_, seq)| seq).collect();
+    // What waits behind the first batch in a lane it holds is free once the batch is gone.
+    assert_eq!(script.port.waiting(), 128 - seqs.len());
+    drop(batch);
+    while let Some(behind) = first.take(now) {
+        seqs.extend(answers(&behind).into_iter().map(|(_, seq)| seq));
+    }
+    seqs.sort_unstable();
+    assert_eq!(seqs, (0..128).collect::<Vec<u16>>());
+    // A driver with nobody to leave the packets to writes them itself.
+    drop(rest);
+    assert!(first.poll_ready(&mut cx_a).is_pending());
+    drop((first, second));
+    driver.look();
+    script.port.input(now, [Received::borrowed(&ask(2, 1))]);
+    assert!(!driver.hand_over());
+    assert_eq!(driver.take(now).expect("its own packet").len(), 1);
+}
+
 #[test]
 fn a_device_that_completes_checksums_gets_them_as_they_are() {
     // Nothing the IP layer sends on its own leaves a checksum to the device; the reply to an

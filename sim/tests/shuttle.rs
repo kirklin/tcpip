@@ -11,6 +11,7 @@
 
 #![cfg(tcpip_shuttle)]
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -484,4 +485,221 @@ fn datagrams_arrive_while_the_configuration_changes_and_captures_come_and_go() {
             pair.settle();
         },
     );
+}
+
+/// Watches the segments that several threads carry from a port at once: on a link that
+/// loses nothing, every segment of a connection starts where the ones before it have ended,
+/// or before that when it is sent again.
+#[derive(Default)]
+struct Order {
+    /// For each pair of ports, where the segments so far have ended.
+    ends: shuttle::sync::Mutex<HashMap<(u16, u16), u32>>,
+    /// How many segments started beyond that.
+    gaps: AtomicUsize,
+}
+
+impl Order {
+    /// Sees an IPv4 packet on its way.
+    fn see(&self, packet: &[u8]) {
+        if packet[9] != 6 {
+            return;
+        }
+        let tcp = &packet[usize::from(packet[0] & 0x0f) * 4..];
+        let ports = (u16::from_be_bytes([tcp[0], tcp[1]]), u16::from_be_bytes([tcp[2], tcp[3]]));
+        let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+        // The sequence space a segment takes: its data, and one for each of SYN and FIN.
+        let len = tcp.len() - usize::from(tcp[12] >> 4) * 4 + usize::from(tcp[13] & 0x02 != 0) + usize::from(tcp[13] & 0x01 != 0);
+        if len == 0 {
+            return;
+        }
+        let end = seq.wrapping_add(len as u32);
+        let mut ends = self.ends.lock().unwrap();
+        match ends.get_mut(&ports) {
+            None => {
+                ends.insert(ports, end);
+            }
+            Some(so_far) => {
+                if (seq.wrapping_sub(*so_far) as i32) > 0 {
+                    self.gaps.fetch_add(1, Ordering::Relaxed);
+                }
+                if (end.wrapping_sub(*so_far) as i32) > 0 {
+                    *so_far = end;
+                }
+            }
+        }
+    }
+}
+
+/// Takes one batch of what waits at one port to the other, as one of several threads that do
+/// so at once: the batch is held until the other port has its packets.
+fn carry(from: &Port, to: &Port, now: Instant, order: &Order) {
+    let Some(batch) = from.take(now) else { return };
+    let frames: Vec<Vec<u8>> = batch.packets().iter().map(|packet| Sent::of(packet).bytes).collect();
+    for frame in &frames {
+        order.see(frame);
+    }
+    to.input(now, frames.iter().map(|frame| Received::borrowed(frame)));
+}
+
+#[test]
+fn several_threads_carry_the_packets_of_a_port_at_once() {
+    check(
+        || {
+            const TOTAL: usize = 8_000;
+            const STREAMS: usize = 3;
+            let pair = Pair::new();
+            let order = Arc::new(Order::default());
+            let listener = pair.stacks[1].tcp_listen(Local::Port(80), ListenOptions::default()).unwrap();
+            // Two threads for each direction of the link, and the thread of the timers.
+            let mut threads = Vec::new();
+            for carrier in 0..4 {
+                let (from, to) = (pair.ports[carrier % 2].clone(), pair.ports[1 - carrier % 2].clone());
+                let (time, done, carrying, order) = (pair.time.clone(), pair.done.clone(), pair.carrying.clone(), order.clone());
+                threads.push(thread::spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        carrying.fetch_add(1, Ordering::Relaxed);
+                        carry(&from, &to, time.now(), &order);
+                        carrying.fetch_sub(1, Ordering::Relaxed);
+                        thread::yield_now();
+                    }
+                }));
+            }
+            let (stacks, time, done) = (pair.stacks.clone(), pair.time.clone(), pair.done.clone());
+            threads.push(thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    time.tick(&stacks);
+                    thread::yield_now();
+                }
+            }));
+            let writers: Vec<_> = (0..STREAMS)
+                .map(|_| {
+                    let client = pair.stacks[0].tcp_connect(None, "10.0.0.2:80".parse().unwrap(), TcpOptions::default()).into_stream().unwrap();
+                    thread::spawn(move || {
+                        write(&client, TOTAL).unwrap();
+                        client
+                    })
+                })
+                .collect();
+            let readers: Vec<_> = (0..STREAMS)
+                .map(|_| {
+                    let server = accept(&listener);
+                    thread::spawn(move || {
+                        let outcome = read(&server);
+                        while server.try_shutdown() == Err(Error::WouldBlock) {
+                            thread::yield_now();
+                        }
+                        (server, outcome)
+                    })
+                })
+                .collect();
+            let clients: Vec<TcpStream> = writers.into_iter().map(|writer| writer.join().unwrap()).collect();
+            let servers: Vec<TcpStream> = readers
+                .into_iter()
+                .map(|reader| {
+                    let (server, outcome) = reader.join().unwrap();
+                    assert_eq!(outcome, (TOTAL, None));
+                    server
+                })
+                .collect();
+            for client in &clients {
+                assert_eq!(read(client), (0, None));
+            }
+            pair.finish(threads);
+            assert_eq!(order.gaps.load(Ordering::Relaxed), 0, "segments were carried in another order than their connections sent them in");
+            drop((clients, servers, listener));
+            pair.settle();
+        },
+    );
+}
+
+/// Wakes a thread that is parked.
+struct Unpark(thread::Thread);
+
+impl std::task::Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// `producers` threads each have a stack answer `each` requests of each of `hosts` hosts of
+/// their own, while `consumers` threads take the answers from its port and wait for more.
+fn wait_for_packets(producers: u8, hosts: u8, each: u16, consumers: usize) {
+    let total = usize::from(producers) * usize::from(hosts) * usize::from(each);
+    let (stack, _interface, port) = stack(1, "10.0.0.1");
+    let taken = Arc::new(AtomicUsize::new(0));
+    // The sequence number the next answer to each host has.
+    let next: Arc<shuttle::sync::Mutex<HashMap<u8, u16>>> = Arc::default();
+    let waiting: Arc<shuttle::sync::Mutex<Vec<thread::Thread>>> = Arc::default();
+    // Each consumer takes what waits and parks until it is woken for more. A packet that woke
+    // nobody while every consumer was parked would leave them parked for good, which shuttle
+    // reports.
+    let consumers: Vec<_> = (0..consumers)
+        .map(|_| {
+            let (port, taken, next, waiting) = (port.clone(), taken.clone(), next.clone(), waiting.clone());
+            thread::spawn(move || {
+                waiting.lock().unwrap().push(thread::current());
+                let waker = std::task::Waker::from(Arc::new(Unpark(thread::current())));
+                let mut cx = std::task::Context::from_waker(&waker);
+                let mut outlet = port.outlet();
+                loop {
+                    outlet.look();
+                    while let Some(batch) = outlet.take(Instant::ZERO) {
+                        {
+                            let mut next = next.lock().unwrap();
+                            for packet in batch.packets() {
+                                let (host, seq) = (packet.head[19], u16::from_be_bytes([packet.head[26], packet.head[27]]));
+                                let expected = next.entry(host).or_insert(0);
+                                assert_eq!(seq, *expected, "the answers to host {host} leave in the order of their requests");
+                                *expected += 1;
+                            }
+                        }
+                        taken.fetch_add(batch.len(), Ordering::SeqCst);
+                    }
+                    if taken.load(Ordering::SeqCst) == total {
+                        // The others have nothing left to wait for.
+                        for thread in waiting.lock().unwrap().iter() {
+                            thread.unpark();
+                        }
+                        return;
+                    }
+                    if outlet.poll_ready(&mut cx).is_pending() {
+                        thread::park();
+                    }
+                }
+            })
+        })
+        .collect();
+    let producers: Vec<_> = (0..producers)
+        .map(|producer| {
+            let port = port.clone();
+            thread::spawn(move || {
+                for seq in 0..each {
+                    for host in 0..hosts {
+                        let from = format!("10.0.0.{}", 10 + producer * hosts + host);
+                        let request = tcpip_sim::packet::echo_request(from.parse().unwrap(), "10.0.0.1".parse().unwrap(), 9, seq, b"");
+                        port.input(Instant::ZERO, [Received::borrowed(&request)]);
+                        thread::yield_now();
+                    }
+                }
+            })
+        })
+        .collect();
+    for thread in producers.into_iter().chain(consumers) {
+        thread.join().unwrap();
+    }
+    assert_eq!((taken.load(Ordering::SeqCst), port.waiting(), stack.memory_used()), (total, 0, 0));
+}
+
+#[test]
+fn a_thread_that_waits_for_a_packet_is_woken_for_it() {
+    // One packet, or one from each of two threads: whichever moment it comes at, between the
+    // looks of the threads that wait and their waits.
+    check(|| wait_for_packets(1, 1, 1, 1));
+    check(|| wait_for_packets(1, 1, 1, 2));
+    check(|| wait_for_packets(2, 1, 1, 2));
+}
+
+#[test]
+fn threads_that_wait_for_packets_are_woken_for_every_one() {
+    check(|| wait_for_packets(2, 2, 6, 3));
 }

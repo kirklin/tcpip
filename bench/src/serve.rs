@@ -1,6 +1,9 @@
 //! Servers on the stack, reached by the kernel over an xtun interface.
 //!
-//!   serve [--offload on|off] [--queues N]
+//!   serve [--offload on|off] [--queues N] [--writers N]
+//!
+//! `--writers` says how many tasks write to each queue of the interface at the same time: as
+//! many as the machine has processors for each queue, unless it says otherwise.
 //!
 //! The interface `bench0` has 10.80.0.1/24 and fd80::1/64 for the kernel; the stack has
 //! 10.80.0.2 and fd80::2. On the stack:
@@ -32,16 +35,19 @@ const DATAGRAM_BUFFER: usize = 4 << 20;
 struct Options {
     offload: bool,
     queues: usize,
+    /// How many tasks write to each queue; as many as there are processors for it if `None`.
+    writers: Option<usize>,
 }
 
 fn options() -> Options {
-    let mut options = Options { offload: cfg!(target_os = "linux"), queues: 1 };
+    let mut options = Options { offload: cfg!(target_os = "linux"), queues: 1, writers: None };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         let value = args.next().expect("a value");
         match flag.as_str() {
             "--offload" => options.offload = value == "on",
             "--queues" => options.queues = value.parse().expect("a number"),
+            "--writers" => options.writers = Some(value.parse().expect("a number")),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -150,9 +156,17 @@ async fn main() -> io::Result<()> {
     for everything in ["0.0.0.0/0", "::/0"] {
         stack.add_route(everything.parse().unwrap(), Route::through(&interface)).map_err(io::Error::from)?;
     }
+    // One task reads each queue, runs the timers and writes; the others only write, each with
+    // a writer of its own, so that the queue is written to from several threads at once.
+    let processors = std::thread::available_parallelism()?.get();
+    let writers = options.writers.unwrap_or((processors / queues.len()).max(1));
+    assert!(writers >= 1, "a queue has at least the writer of the task that drives it");
     let mut drivers = tokio::task::JoinSet::new();
     for (index, queue) in queues.into_iter().enumerate() {
         let (reader, writer) = queue.split()?;
+        for _ in 1..writers {
+            drivers.spawn(tcpip::output(interface.port(index), writer.try_clone()?));
+        }
         drivers.spawn(tcpip::drive(interface.port(index), reader, writer));
     }
     let counters: [Arc<AtomicU64>; 4] = Default::default();

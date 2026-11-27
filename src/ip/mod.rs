@@ -860,6 +860,7 @@ fn enqueue(context: &mut Context<'_>, path: &Path, port: usize, counted: bool, s
 /// sends the packet counts the memory of its body.
 pub(crate) fn push(context: &mut Context<'_>, iface: &Iface, port: usize, counted: bool, mut packet: Queued) {
     let port = &iface.state.ports[port % iface.state.ports.len()];
+    let lane = crate::port::lane(&packet.head[iface.link_len()..], &packet.body);
     // What nobody holds back at its source is held back here.
     if !counted && packet.owner.is_none() && port.len() >= QUEUE_LIMIT {
         return context.dropped(DropReason::QueueFull);
@@ -870,7 +871,7 @@ pub(crate) fn push(context: &mut Context<'_>, iface: &Iface, port: usize, counte
     if let Some(owner) = &packet.owner {
         owner.queued(len as u64);
     }
-    if let Some(waker) = port.push(packet) {
+    if let Some(waker) = port.push(lane, packet) {
         context.wakers.push(waker);
     }
 }

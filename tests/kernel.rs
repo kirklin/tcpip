@@ -124,8 +124,9 @@ struct FaultyReader(Reader, Faults);
 struct FaultyWriter(Writer, Faults);
 
 impl Read for FaultyReader {
-    fn poll_read(&mut self, cx: &mut Context<'_>, port: &Port, clock: &Clock) -> Poll<io::Result<()>> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, port: &Port, clock: &Clock) -> Poll<io::Result<usize>> {
         let mut batch = std::task::ready!(self.0.poll_recv(cx))?;
+        let count = batch.len();
         let (every, counted, late) = (self.1.lose_in, &self.1.counted.0, &self.1.late);
         // The frames that are not lost go over as the reader of xtun hands them over: one that
         // has a block of memory to itself with its block.
@@ -142,7 +143,7 @@ impl Read for FaultyReader {
             })
         });
         port.input(clock.now(), frames);
-        Poll::Ready(Ok(()))
+        Poll::Ready(Ok(count))
     }
 }
 
@@ -183,6 +184,12 @@ impl Net {
     /// larger than the MTU, and with `faults` between the stack and the device. Ready once the
     /// kernel takes packets from it.
     async fn new(subnet: u8, v6: bool, offload: bool, faults: Faults) -> Net {
+        Net::with_writers(subnet, v6, offload, faults, 1).await
+    }
+
+    /// The same, with `writers` tasks that write to each queue of the device at the same
+    /// time: the one that drives the queue's port, and the others with a writer of their own.
+    async fn with_writers(subnet: u8, v6: bool, offload: bool, faults: Faults, writers: usize) -> Net {
         let (kernel, ours, prefix): (IpAddr, IpAddr, u8) = if v6 {
             (format!("fd88:{subnet:x}::1").parse().unwrap(), format!("fd88:{subnet:x}::2").parse().unwrap(), 64)
         } else {
@@ -210,6 +217,9 @@ impl Net {
         for (index, queue) in queues.into_iter().enumerate() {
             let (reader, writer) = queue.split().unwrap();
             let port = interface.port(index);
+            for _ in 1..writers {
+                tasks.push(tokio::spawn(tcpip::output(port.clone(), FaultyWriter(writer.try_clone().unwrap(), faults.clone()))));
+            }
             tasks.push(tokio::spawn(tcpip::drive(port, FaultyReader(reader, faults.clone()), FaultyWriter(writer, faults.clone()))));
         }
         let net = Net { stack, kernel, ours, _device: device, tasks };
@@ -451,6 +461,43 @@ async fn many_connections_at_once() {
     // Every connection has closed in both directions; those that closed first linger.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(net.stack.memory_used(), 0);
+}
+
+/// How many segments the kernel has put aside so far because they came before the ones in
+/// front of them: what Linux counts as `TCPOFOQueue`.
+#[cfg(target_os = "linux")]
+fn out_of_order() -> u64 {
+    let counters = std::fs::read_to_string("/proc/net/netstat").unwrap();
+    let mut lines = counters.lines().filter(|line| line.starts_with("TcpExt:"));
+    let (names, values) = (lines.next().unwrap(), lines.next().unwrap());
+    let at = names.split_whitespace().position(|name| name == "TCPOFOQueue").unwrap();
+    values.split_whitespace().nth(at).unwrap().parse().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "creates interfaces: run as root with --ignored"]
+async fn several_tasks_write_to_the_device_at_once() {
+    for (subnet, offload) in [(16, false), (17, cfg!(target_os = "linux"))] {
+        #[cfg(target_os = "linux")]
+        let before = out_of_order();
+        let net = Net::with_writers(subnet, false, offload, Faults::default(), 4).await;
+        let listener = net.stack.tcp_listen(Local::Port(7000), ListenOptions::default()).unwrap();
+        // The stack writes 4 MiB to each of 32 connections and reads 1 MiB from each.
+        let mut exchanges = Vec::new();
+        for _ in 0..32 {
+            let (kernel, incoming) = tokio::join!(net.kernel_connect(7000), listener.accept());
+            let stream = incoming.unwrap().accept().await.unwrap();
+            exchanges.push(tokio::spawn(exchange(kernel.unwrap(), stream, 1 << 20, 4 << 20)));
+        }
+        for exchange in exchanges {
+            exchange.await.unwrap();
+        }
+        // The device loses nothing: what the stack writes to it from four tasks reaches the
+        // kernel in the order in which each connection sent it.
+        #[cfg(target_os = "linux")]
+        assert_eq!(out_of_order(), before, "segments reached the kernel before the ones in front of them");
+        drop(net);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

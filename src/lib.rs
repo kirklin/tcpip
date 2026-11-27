@@ -29,11 +29,11 @@ pub mod xtun;
 pub use address::Prefix;
 pub use capture::{Capture, Captured, Direction};
 #[cfg(feature = "tokio")]
-pub use drive::drive;
+pub use drive::{drive, output};
 pub use error::{Error, Result};
 pub use link::address::AddressStatus;
 pub use link::router::RouterAdvertisements;
-pub use port::{Data, Port, Received, Transmit};
+pub use port::{Data, Outgoing, Outlet, Port, Received, Transmit};
 pub use socket::icmp::{Answer, IcmpSocket, Ping, Pings, Reply};
 #[cfg(feature = "tokio")]
 pub use socket::io::{ReadHalf, WriteHalf};
