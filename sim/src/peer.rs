@@ -12,7 +12,7 @@ use crate::packet::{Segment, Tcp, Transport};
 use crate::script::Script;
 
 /// Where the segments of a peer go and where the answers to them come from: the stack of a
-/// script.
+/// script, or whatever a [`Target`](crate::target::Target) stands for.
 pub trait Wire {
     /// The time in milliseconds, which a peer that sends timestamps counts from.
     fn millis(&self) -> u32;

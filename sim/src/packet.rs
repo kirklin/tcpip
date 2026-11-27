@@ -438,6 +438,45 @@ pub fn parse(packet: &[u8]) -> Parsed {
     parsed
 }
 
+/// Reads a packet that anything may have sent, the kernel of a system for one: the TCP
+/// segment it carries and the addresses it travels between, if it carries one whole. The
+/// checksum of the segment has to be right; how its sender writes options is its own affair.
+pub fn segment_of(packet: &[u8]) -> Option<(IpAddr, IpAddr, Segment)> {
+    let (src, dst, payload): (IpAddr, IpAddr, &[u8]) = match packet.first()? >> 4 {
+        4 => {
+            let header = ipv4::Header::parse(packet, true).ok()?;
+            if header.protocol != protocol::TCP || header.is_fragment() || header.total_len > packet.len() {
+                return None;
+            }
+            (header.src.into(), header.dst.into(), &packet[header.header_len..header.total_len])
+        }
+        6 => {
+            let header = ipv6::Header::parse(packet).ok()?;
+            let upper = ipv6::walk(packet, &header).ok()?;
+            if upper.protocol != protocol::TCP || upper.fragment.is_some() || header.total_len() > packet.len() {
+                return None;
+            }
+            (header.src.into(), header.dst.into(), &packet[upper.offset..header.total_len()])
+        }
+        _ => return None,
+    };
+    let header = tcp::Header::parse(payload).ok()?;
+    assert_eq!(Ip::new(src, dst, protocol::TCP).pseudo(payload.len()).bytes(payload).fold(), 0xffff, "the TCP checksum is right");
+    let options = &payload[tcp::HEADER_LEN..header.header_len];
+    let segment = Segment {
+        src_port: header.src_port,
+        dst_port: header.dst_port,
+        seq: header.seq,
+        ack: header.ack,
+        flags: header.flags,
+        window: header.window,
+        options: tcp::Options::parse(options),
+        raw_options: options.to_vec(),
+        data: payload[header.header_len..].to_vec(),
+    };
+    Some((src, dst, segment))
+}
+
 /// A packet as a stack handed it to its device.
 #[derive(Clone, Debug)]
 pub struct Sent {

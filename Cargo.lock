@@ -758,7 +758,9 @@ dependencies = [
  "bytes",
  "pcap-file",
  "shuttle",
+ "socket2",
  "tcpip",
+ "xtun",
  "xtun-wire",
 ]
 

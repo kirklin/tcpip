@@ -3,11 +3,15 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "kernel")]
+pub mod kernel;
 pub mod packet;
 pub mod peer;
 pub mod script;
+pub mod target;
 pub mod world;
 
 pub use peer::{Peer, Wire, now, poll_once};
 pub use script::Script;
+pub use target::{StackTarget, Target};
 pub use world::{Link, LinkStats, World};
