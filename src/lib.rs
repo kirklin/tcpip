@@ -23,6 +23,8 @@ pub mod tcp;
 pub mod time;
 pub mod udp;
 pub mod wire;
+#[cfg(feature = "xtun")]
+pub mod xtun;
 
 pub use address::Prefix;
 pub use capture::{Capture, Captured, Direction};

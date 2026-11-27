@@ -13,6 +13,8 @@ description = "TCP, UDP and ICMP over IPv4 and IPv6 in user space: IP packets on
 default = ["tokio"]
 # `TcpStream` as `AsyncRead` and `AsyncWrite`, and a loop that drives a port.
 tokio = ["dep:tokio"]
+# Drives a port with a queue of an xtun device.
+xtun = ["tokio", "dep:xtun"]
 # Writes what a capture sees into a pcapng file.
 pcap = ["dep:pcap-file"]
 
@@ -24,6 +26,7 @@ rand_chacha = "0.10"
 siphasher = "1"
 smallvec = "1.15"
 tokio = { version = "1.54", features = ["time"], optional = true }
+xtun = { version = "0.1.0", features = ["bytes"], optional = true }
 xtun-wire = "0.1.0"
 
 # The locks and atomics of a build with `--cfg tcpip_shuttle`, whose threads shuttle runs
