@@ -8,14 +8,23 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+bytes = "1.12"
 libfuzzer-sys = "0.4"
 tcpip = { path = "..", default-features = false }
+tcpip-sim = { path = "../sim" }
 
 [workspace]
 
 [[bin]]
 name = "wire"
 path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "link"
+path = "fuzz_targets/link.rs"
 test = false
 doc = false
 bench = false

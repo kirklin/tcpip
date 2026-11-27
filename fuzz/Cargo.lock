@@ -415,8 +415,19 @@ dependencies = [
 name = "tcpip-fuzz"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "libfuzzer-sys",
  "tcpip",
+ "tcpip-sim",
+]
+
+[[package]]
+name = "tcpip-sim"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "tcpip",
+ "xtun-wire",
 ]
 
 [[package]]
