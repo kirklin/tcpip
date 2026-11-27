@@ -1,0 +1,27 @@
+[package]
+name = "tcpip-bench"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+description = "Servers on the stack over an xtun interface, the same servers on smoltcp, and the load a kernel puts on them"
+
+[[bin]]
+name = "serve"
+path = "src/serve.rs"
+
+[[bin]]
+name = "load"
+path = "src/load.rs"
+
+[[bin]]
+name = "smol"
+path = "src/smol.rs"
+
+[dependencies]
+bytes = "1.12"
+socket2 = "0.6"
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-tcp-cubic", "socket-udp"] }
+tcpip = { path = "..", features = ["xtun"] }
+tokio = { version = "1.54", features = ["full"] }
+xtun = { version = "0.1.1", features = ["bytes"] }
