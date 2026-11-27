@@ -11,5 +11,9 @@ bytes = "1.12"
 tcpip = { path = "..", default-features = false }
 xtun-wire = "0.1.0"
 
+[dev-dependencies]
+pcap-file = "3"
+tcpip = { path = "..", default-features = false, features = ["pcap"] }
+
 [lints.rust]
 missing_docs = "warn"

@@ -11,6 +11,8 @@ pub mod drive;
 pub mod error;
 pub mod ip;
 mod link;
+#[cfg(feature = "pcap")]
+pub mod pcap;
 pub mod port;
 pub mod random;
 pub mod socket;

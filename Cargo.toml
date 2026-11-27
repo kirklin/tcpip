@@ -13,10 +13,13 @@ description = "TCP, UDP and ICMP over IPv4 and IPv6 in user space: IP packets on
 default = ["tokio"]
 # `TcpStream` as `AsyncRead` and `AsyncWrite`, and a loop that drives a port.
 tokio = ["dep:tokio"]
+# Writes what a capture sees into a pcapng file.
+pcap = ["dep:pcap-file"]
 
 [dependencies]
 bytes = "1.12"
 hashbrown = "0.17"
+pcap-file = { version = "3", optional = true }
 rand_chacha = "0.10"
 siphasher = "1"
 smallvec = "1.15"
