@@ -35,12 +35,18 @@ xtun-wire = "0.1.0"
 shuttle = "0.9"
 
 [dev-dependencies]
+ipnet = "2"
 proptest = "1.12"
-tokio = { version = "1.54", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
+socket2 = "0.6"
+tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [[test]]
 name = "drive"
 required-features = ["tokio"]
+
+[[test]]
+name = "kernel"
+required-features = ["xtun"]
 
 [lints.rust]
 missing_docs = "warn"
