@@ -1007,9 +1007,9 @@ dependencies = [
 
 [[package]]
 name = "xtun"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77e1c51545a56f9499e701f45941632359703f00b0d25aea1c6cc0e6c9d8dd6e"
+checksum = "66fd9e4d1786c709a50e13e210c933284bf3d53703b401a7f7c6e2899e1e00d0"
 dependencies = [
  "bytes",
  "io-uring",
