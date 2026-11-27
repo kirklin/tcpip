@@ -5,6 +5,7 @@
 
 pub mod address;
 pub mod buffer;
+pub mod capture;
 #[cfg(feature = "tokio")]
 pub mod drive;
 pub mod error;
@@ -22,6 +23,7 @@ pub mod udp;
 pub mod wire;
 
 pub use address::Prefix;
+pub use capture::{Capture, Captured, Direction};
 #[cfg(feature = "tokio")]
 pub use drive::drive;
 pub use error::{Error, Result};

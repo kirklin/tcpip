@@ -11,6 +11,7 @@ use hashbrown::HashMap;
 
 use crate::address::Prefix;
 use crate::buffer::{Memory, Pool};
+use crate::capture::{Capture, Taps};
 use crate::error::{Error, Result};
 use crate::ip::hook::Hook;
 use crate::ip::icmp::Limiter;
@@ -231,6 +232,8 @@ pub(crate) struct IfaceState {
     pub groups: Mutex<Groups>,
     /// What the interface advertises as a router, and what it has learned from routers.
     pub routers: Mutex<Routers>,
+    /// Who watches the frames of the interface.
+    pub taps: Taps,
 }
 
 impl std::fmt::Debug for Routers {
@@ -271,7 +274,7 @@ pub(crate) struct Config {
 
 impl Config {
     fn new(keys: &Keys) -> Config {
-        let state = Arc::new(IfaceState { ports: Box::new([]), counters: Counters::default(), link: None, groups: Mutex::default(), routers: Mutex::default() });
+        let state = Arc::new(IfaceState { ports: Box::new([]), counters: Counters::default(), link: None, groups: Mutex::default(), routers: Mutex::default(), taps: Taps::default() });
         let loopback = Iface {
             id: LOOPBACK,
             kind: Kind::Loopback,
@@ -704,7 +707,7 @@ impl Stack {
             let id = config.interfaces.len() as u32;
             let ports = (0..builder.ports).map(|_| PortState::default()).collect();
             let link = matches!(builder.kind, Kind::Ethernet(_)).then(|| Link::new(keys.tables));
-            let state = Arc::new(IfaceState { ports, counters: Counters::default(), link, groups: Mutex::default(), routers: Mutex::default() });
+            let state = Arc::new(IfaceState { ports, counters: Counters::default(), link, groups: Mutex::default(), routers: Mutex::default(), taps: Taps::default() });
             config.interfaces.push(Some(Arc::new(Iface {
                 id,
                 kind: builder.kind,
@@ -871,6 +874,12 @@ impl Stack {
     /// `local`, or from whatever address the route to each destination gives.
     pub fn icmp_bind(&self, local: Option<IpAddr>) -> Result<IcmpSocket> {
         IcmpSocket::bind(self, local)
+    }
+
+    /// Watches an interface: the capture that comes back sees every frame that arrives on
+    /// the interface and every packet that leaves through it from now on.
+    pub fn capture(&self, interface: &Interface) -> Result<Capture> {
+        Capture::open(self, interface.id)
     }
 
     /// A raw socket for the IP protocol with the number `protocol`.

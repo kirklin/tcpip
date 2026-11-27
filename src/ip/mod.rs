@@ -20,6 +20,7 @@ use xtun_wire::{Checksum, Gso};
 
 use crate::address::{scope_v4, scope_v6, valid_source_v4, valid_source_v6};
 use crate::buffer::{Pool, Pressure};
+use crate::capture::Direction;
 use crate::error::{Error, Result};
 use crate::link::neighbor::{Neighbor, Sender};
 use crate::link::{self};
@@ -201,6 +202,9 @@ pub(crate) fn input_frame<'f>(context: &mut Context<'_>, iface: &'f Arc<Iface>, 
     };
     iface.state.counters.received(data.len());
     context.inner.stats.total.received(data.len());
+    if iface.state.taps.active() {
+        iface.state.taps.see(&context.inner.memory, context.now, Direction::In, &[data], &mut context.wakers);
+    }
     let arrival = Arrival { iface, port, origin, checksum: frame.checksum, gso: frame.gso, link_src: None, hooked: 0 };
     if iface.link_address().is_none() {
         return input_packet(context, arrival, data, batch);

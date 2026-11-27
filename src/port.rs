@@ -280,6 +280,18 @@ impl Port {
             }
             let packets: Vec<Transmit<'_>> =
                 batch.iter().map(|packet| Transmit { head: &packet.head, body: &packet.body, checksum: packet.checksum, gso: packet.gso }).collect();
+            if self.state.taps.active() {
+                // Whoever watches the interface sees each packet as it is handed over.
+                let mut wakers = Vec::new();
+                for packet in &batch {
+                    let mut pieces: SmallVec<[&[u8]; 4]> = SmallVec::from_iter([&packet.head[..]]);
+                    pieces.extend(packet.body.iter().map(|piece| &piece[..]));
+                    self.state.taps.see(&inner.memory, inner.see(now), crate::capture::Direction::Out, &pieces, &mut wakers);
+                }
+                for waker in wakers {
+                    waker.wake();
+                }
+            }
             write(&packets);
             drop(packets);
             for packet in batch.drain(..) {
