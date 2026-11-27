@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 500" width="1320" height="500">
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #fff; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .title { font-size: 30px; font-weight: 600; }
+    .section { font-size: 21px; }
+    .name { font-size: 22px; font-weight: 600; }
+    .sub { font-size: 15px; }
+    .note { font-size: 16px; fill: #9a9a9a; }
+    .caption { font-size: 22px; font-style: italic; fill: #e6e6e6; }
+    .box { stroke: #fff; stroke-opacity: 0.9; stroke-width: 1.5; }
+    .on-light { fill: #000; }
+    .flow { stroke: #fff; stroke-width: 2; }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#fff"/>
+    </marker>
+  </defs>
+  <rect width="1320" height="500" fill="#000"/>
+
+  <text class="title" x="32" y="48">Where it sits</text>
+
+  <g class="section" text-anchor="middle">
+    <text x="174" y="126">The device</text>
+    <text x="826" y="126">Your process</text>
+  </g>
+  <line x1="340" y1="96" x2="340" y2="370" stroke="#8a8a8a" stroke-width="2" stroke-dasharray="2 7"/>
+
+  <g text-anchor="middle">
+    <rect class="box" x="64" y="170" width="220" height="110" rx="6" fill="#F6E3A0"/>
+    <text class="name on-light" x="174" y="220">TUN · TAP</text>
+    <text class="sub on-light" x="174" y="250">or a virtual machine</text>
+
+    <rect class="box" x="396" y="170" width="210" height="110" rx="6" fill="#4F9BF7"/>
+    <text class="name on-light" x="501" y="220">Port</text>
+    <text class="sub on-light" x="501" y="250">one queue of the device</text>
+
+    <rect class="box" x="662" y="170" width="260" height="110" rx="6" fill="#4F9BF7"/>
+    <text class="name on-light" x="792" y="220">Stack</text>
+    <text class="sub on-light" x="792" y="250">IP · TCP · UDP · ICMP</text>
+
+    <rect class="box" x="978" y="170" width="278" height="110" rx="6" fill="#5C5C5C"/>
+    <text class="name" x="1117" y="220">Your code</text>
+    <text class="sub" x="1117" y="250">TcpStream · UdpSocket</text>
+  </g>
+
+  <g class="flow" marker-end="url(#arrow)">
+    <line x1="290" y1="206" x2="390" y2="206"/>
+    <line x1="612" y1="206" x2="656" y2="206"/>
+    <line x1="928" y1="206" x2="972" y2="206"/>
+    <line x1="972" y1="246" x2="928" y2="246"/>
+    <line x1="656" y1="246" x2="612" y2="246"/>
+    <line x1="390" y1="246" x2="290" y2="246"/>
+  </g>
+
+  <g text-anchor="middle">
+    <text class="mono note" x="174" y="312">an xtun queue</text>
+    <text class="mono note" x="174" y="334">a simulated link</text>
+    <text class="mono note" x="501" y="312">input · output</text>
+    <text class="mono note" x="501" y="334">64 KiB segments</text>
+    <text class="mono note" x="792" y="312">10.0.0.2/24</text>
+    <text class="mono note" x="792" y="334">routes · timers</text>
+    <text class="mono note" x="1117" y="312">async · poll_ · try_</text>
+    <text class="mono note" x="1117" y="334">AsyncRead · AsyncWrite</text>
+  </g>
+
+  <text class="caption" x="32" y="424">Frames that a device reads go into a Port, and the packets that the stack sends come out of it.</text>
+  <text class="caption" x="32" y="458">In between, the stack is a host with addresses of its own, and your code uses its sockets.</text>
+</svg>

@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 610" width="1320" height="610">
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #fff; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .title { font-size: 30px; font-weight: 600; }
+    .heading { font-size: 22px; font-weight: 500; }
+    .name { font-size: 23px; font-weight: 600; }
+    .sub { font-size: 15px; fill: #9a9a9a; }
+    .note { font-size: 16px; fill: #9a9a9a; }
+    .legend { font-size: 17px; fill: #d0d0d0; }
+    .caption { font-size: 22px; font-style: italic; fill: #e6e6e6; }
+    .box { stroke: #fff; stroke-opacity: 0.9; stroke-width: 1.5; }
+    .hdr { fill: #4F9BF7; }
+    .pay { fill: #5C5C5C; }
+    .pass { fill: none; stroke: #F6E3A0; stroke-width: 1.5; }
+    .cut { stroke: #000; stroke-opacity: 0.45; stroke-width: 1.5; }
+    .flow { stroke: #fff; stroke-width: 2; }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#fff"/>
+    </marker>
+    <g id="packet">
+      <rect class="box hdr" width="9" height="34"/>
+      <rect class="box pay" x="9" width="25" height="34"/>
+    </g>
+    <g id="left">
+      <rect class="box hdr" x="330" width="18" height="34"/>
+      <rect class="box pay" x="348" width="342" height="34"/>
+      <path class="cut" d="M366 1V33M384 1V33M402 1V33M420 1V33M438 1V33M456 1V33M474 1V33M492 1V33M510 1V33M528 1V33M546 1V33M564 1V33M582 1V33M600 1V33M618 1V33M636 1V33M654 1V33M672 1V33"/>
+    </g>
+    <g id="right">
+      <rect class="box hdr" x="885" width="18" height="34"/>
+      <rect class="box pay" x="903" width="342" height="34"/>
+      <path class="cut" d="M921 1V33M939 1V33M957 1V33M975 1V33M993 1V33M1011 1V33M1029 1V33M1047 1V33M1065 1V33M1083 1V33M1101 1V33M1119 1V33M1137 1V33M1155 1V33M1173 1V33M1191 1V33M1209 1V33M1227 1V33"/>
+    </g>
+  </defs>
+  <rect width="1320" height="610" fill="#000"/>
+
+  <text class="title" x="32" y="48">TCP takes segments whole</text>
+  <rect class="pass" x="750" y="30" width="18" height="18" rx="4"/>
+  <text class="legend" x="778" y="45">one pass through TCP</text>
+  <rect class="box hdr" x="988" y="30" width="18" height="18" rx="2"/>
+  <text class="legend" x="1016" y="45">headers</text>
+  <rect class="box pay" x="1108" y="30" width="18" height="18" rx="2"/>
+  <text class="legend" x="1136" y="45">payload</text>
+
+  <text class="heading" x="64" y="108">Receive: what goes into TCP</text>
+
+  <text class="name" x="64" y="162">Segments</text>
+  <text class="mono sub" x="64" y="186">the device offloads</text>
+  <use href="#left" y="140"/>
+  <rect class="pass" x="878" y="133" width="374" height="48" rx="6"/>
+  <use href="#right" y="140"/>
+  <text class="mono note" x="330" y="206">a segment of up to 64 KiB, as the device hands it over</text>
+  <text class="mono note" x="1252" y="206" text-anchor="end">1 lock · 1 pass · 1 ACK</text>
+
+  <text class="name" x="64" y="262">Packets of the MTU</text>
+  <text class="mono sub" x="64" y="286">the device does not</text>
+  <use href="#packet" x="330" y="240"/>
+  <use href="#packet" x="370" y="240"/>
+  <use href="#packet" x="410" y="240"/>
+  <use href="#packet" x="450" y="240"/>
+  <use href="#packet" x="490" y="240"/>
+  <use href="#packet" x="530" y="240"/>
+  <use href="#packet" x="570" y="240"/>
+  <use href="#packet" x="610" y="240"/>
+  <text x="668" y="263" font-size="22">…</text>
+  <rect class="pass" x="878" y="233" width="374" height="48" rx="6"/>
+  <use href="#right" y="240"/>
+  <text class="mono note" x="330" y="306">packets of one flow, joined by the rules of Linux's receive offload</text>
+  <text class="mono note" x="1252" y="306" text-anchor="end">1 lock · 1 pass · 1 ACK</text>
+
+  <text class="heading" x="64" y="368">Send: what TCP makes</text>
+
+  <text class="name" x="64" y="422">Segments</text>
+  <text class="mono sub" x="64" y="446">or packets of the MTU</text>
+  <rect class="pass" x="323" y="393" width="374" height="48" rx="6"/>
+  <use href="#left" y="400"/>
+  <use href="#right" y="400"/>
+  <text class="mono note" x="330" y="470">every packet refers to the send queue: no payload is copied</text>
+
+  <g class="flow" marker-end="url(#arrow)">
+    <line x1="708" y1="157" x2="866" y2="157"/>
+    <line x1="708" y1="257" x2="866" y2="257"/>
+    <line x1="708" y1="417" x2="866" y2="417"/>
+  </g>
+  <g text-anchor="middle">
+    <text class="mono note" x="787" y="145">as it is</text>
+    <text class="mono note" x="787" y="245">joined</text>
+    <text class="mono note" x="787" y="405">gso_size = MSS</text>
+  </g>
+
+  <text class="caption" x="32" y="540">Each connection that a batch touches is locked once, goes through TCP once and sends at most one</text>
+  <text class="caption" x="32" y="574">ACK. A device that cannot cut segments gets packets of the MTU, from the same code.</text>
+</svg>

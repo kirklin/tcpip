@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 790" width="1320" height="790">
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #fff; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .title { font-size: 30px; font-weight: 600; }
+    .name { font-size: 28px; font-weight: 600; }
+    .desc { font-size: 18px; fill: #9a9a9a; }
+    .note { font-size: 17px; fill: #9a9a9a; }
+    .layer { fill: #0e0e0e; stroke: #2e2e2e; stroke-width: 1.5; }
+    .chip { stroke: #fff; stroke-opacity: 0.9; stroke-width: 1.5; }
+    .on-light { fill: #000; font-size: 20px; font-weight: 500; }
+    .on-dark { fill: #fff; font-size: 20px; font-weight: 500; }
+  </style>
+  <rect width="1320" height="790" fill="#000"/>
+
+  <text class="title" x="32" y="48">Architecture</text>
+
+  <rect class="layer" x="32" y="96" width="1256" height="150" rx="14"/>
+  <text class="name" x="64" y="150">sockets</text>
+  <text class="desc" x="64" y="182">what your</text>
+  <text class="desc" x="64" y="204">code calls</text>
+  <g dominant-baseline="central" text-anchor="middle">
+    <rect class="chip" x="300" y="124" width="172" height="56" rx="8" fill="#4F9BF7"/>
+    <text class="on-light" x="386" y="152">TcpListener</text>
+    <rect class="chip" x="486" y="124" width="172" height="56" rx="8" fill="#4F9BF7"/>
+    <text class="on-light" x="572" y="152">TcpStream</text>
+    <rect class="chip" x="672" y="124" width="172" height="56" rx="8" fill="#4F9BF7"/>
+    <text class="on-light" x="758" y="152">UdpSocket</text>
+    <rect class="chip" x="858" y="124" width="172" height="56" rx="8" fill="#4F9BF7"/>
+    <text class="on-light" x="944" y="152">IcmpSocket</text>
+    <rect class="chip" x="1044" y="124" width="172" height="56" rx="8" fill="#4F9BF7"/>
+    <text class="on-light" x="1130" y="152">RawSocket</text>
+  </g>
+  <text class="mono note" x="300" y="220">async · poll_ · try_, AsyncRead and AsyncWrite on Tokio</text>
+
+  <rect class="layer" x="32" y="266" width="1256" height="150" rx="14"/>
+  <text class="name" x="64" y="320">TCP</text>
+  <text class="desc" x="64" y="352">64 shards,</text>
+  <text class="desc" x="64" y="374">timer wheels</text>
+  <g dominant-baseline="central" text-anchor="middle">
+    <rect class="chip" x="300" y="294" width="172" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="386" y="322">RACK-TLP</text>
+    <rect class="chip" x="486" y="294" width="172" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="572" y="322">CUBIC · BBR</text>
+    <rect class="chip" x="672" y="294" width="172" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="758" y="322">pacing</text>
+    <rect class="chip" x="858" y="294" width="172" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="944" y="322">SYN cookies</text>
+    <rect class="chip" x="1044" y="294" width="172" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="1130" y="322">Fast Open</text>
+  </g>
+  <text class="mono note" x="300" y="390">RFC 9293 · 7323 · 2018 · 8985 · 6937 · 9438 · 3168 · 5961 · 7413</text>
+
+  <rect class="layer" x="32" y="436" width="1256" height="150" rx="14"/>
+  <text class="name" x="64" y="490">IP</text>
+  <text class="desc" x="64" y="522">IPv4, IPv6</text>
+  <text class="desc" x="64" y="544">and Ethernet</text>
+  <g dominant-baseline="central" text-anchor="middle">
+    <rect class="chip" x="300" y="464" width="172" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="386" y="492">reassembly</text>
+    <rect class="chip" x="486" y="464" width="172" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="572" y="492">routes</text>
+    <rect class="chip" x="672" y="464" width="172" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="758" y="492">ICMP errors</text>
+    <rect class="chip" x="858" y="464" width="172" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="944" y="492">forwarding</text>
+    <rect class="chip" x="1044" y="464" width="172" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="1130" y="492">hooks</text>
+  </g>
+  <text class="mono note" x="300" y="560">path MTU · ARP · neighbor discovery · DAD · IGMP · MLD</text>
+
+  <rect class="layer" x="32" y="606" width="1256" height="150" rx="14"/>
+  <text class="name" x="64" y="660">ports</text>
+  <text class="desc" x="64" y="692">one for each</text>
+  <text class="desc" x="64" y="714">device queue</text>
+  <g dominant-baseline="central" text-anchor="middle">
+    <rect class="chip" x="300" y="634" width="172" height="56" rx="8" fill="#5C5C5C"/>
+    <text class="on-dark" x="386" y="662">input</text>
+    <rect class="chip" x="486" y="634" width="172" height="56" rx="8" fill="#5C5C5C"/>
+    <text class="on-dark" x="572" y="662">output</text>
+    <rect class="chip" x="672" y="634" width="172" height="56" rx="8" fill="#5C5C5C"/>
+    <text class="on-dark" x="758" y="662">advance</text>
+    <rect class="chip" x="858" y="634" width="172" height="56" rx="8" fill="#5C5C5C"/>
+    <text class="on-dark" x="944" y="662">drive</text>
+    <rect class="chip" x="1044" y="634" width="172" height="56" rx="8" fill="#5C5C5C"/>
+    <text class="on-dark" x="1130" y="662">xtun</text>
+  </g>
+  <text class="mono note" x="300" y="730">batches of frames in · batches of packets out · timers</text>
+</svg>
