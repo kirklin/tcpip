@@ -92,7 +92,7 @@ struct Pair {
 }
 
 fn stack(seed: u8, address: &str) -> (Stack, Interface, Port) {
-    let stack = Stack::builder().seed([seed; 32]).shards(4).build(Instant::ZERO);
+    let stack = Stack::builder([seed; 32]).shards(4).build(Instant::ZERO);
     let interface = stack.add_interface(Interface::ip()).unwrap();
     interface.add_address(format!("{address}/24").parse().unwrap()).unwrap();
     stack.add_route("0.0.0.0/0".parse().unwrap(), Route::through(&interface)).unwrap();

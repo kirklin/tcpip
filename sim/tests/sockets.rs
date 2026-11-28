@@ -295,7 +295,7 @@ fn a_payload_longer_than_a_packet_holds_is_refused_with_hooks_and_without() {
 #[test]
 fn at_the_memory_limit_sockets_take_nothing_more() {
     const LIMIT: u64 = 20_000;
-    let mut script = Script::with_stack(Stack::builder().memory_limit(LIMIT), Interface::ip().any_address(true));
+    let mut script = Script::with_stack(Stack::builder([0; 32]).memory_limit(LIMIT), Interface::ip().any_address(true));
     let (peer, local) = (Script::peer_v4(), Script::local_v4());
     let raw = script.stack.raw_bind(132).unwrap();
     let echoes = script.stack.icmp_bind(None).unwrap();

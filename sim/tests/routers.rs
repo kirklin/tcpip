@@ -105,7 +105,7 @@ fn an_interface_that_advertises_tells_the_hosts_on_its_link() {
 
 /// A stack that takes router advertisements, with its address on the link in use.
 fn host(seed: u8) -> Script {
-    let mut script = Script::with_stack(Stack::builder().seed([seed; 32]), Interface::ethernet(OWN).conflict_detection(false).accept_router_advertisements(true));
+    let mut script = Script::with_stack(Stack::builder([seed; 32]), Interface::ethernet(OWN).conflict_detection(false).accept_router_advertisements(true));
     // Its way out is for the routers on the link to tell.
     script.stack.remove_route("::/0".parse().unwrap()).unwrap();
     script.collect();
@@ -317,7 +317,7 @@ fn the_address_that_changes_gets_a_successor_before_it_stops_being_used() {
 
 #[test]
 fn an_address_a_host_made_that_another_host_has_is_made_anew() {
-    let mut script = Script::with_stack(Stack::builder().seed([6; 32]), Interface::ethernet(OWN).accept_router_advertisements(true));
+    let mut script = Script::with_stack(Stack::builder([6; 32]), Interface::ethernet(OWN).accept_router_advertisements(true));
     script.sleep(Duration::from_secs(12));
     script.inject(&advert(1800, 86_400, 3600, |_| {}));
     // Both addresses are asked for first, each within a second.

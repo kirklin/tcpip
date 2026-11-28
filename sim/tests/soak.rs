@@ -168,7 +168,7 @@ impl Soak {
         let mut stacks = Vec::new();
         let mut ports = Vec::new();
         for host in 1..=2u8 {
-            let stack = Stack::builder().seed([host ^ seed as u8; 32]).memory_limit(MEMORY).build(Instant::ZERO);
+            let stack = Stack::builder([host ^ seed as u8; 32]).memory_limit(MEMORY).build(Instant::ZERO);
             let interface = stack.add_interface(Interface::ip()).unwrap();
             interface.add_address(format!("10.1.0.{host}/24").parse().unwrap()).unwrap();
             stack.add_route("0.0.0.0/0".parse().unwrap(), Route::through(&interface)).unwrap();

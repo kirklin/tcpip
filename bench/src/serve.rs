@@ -17,6 +17,7 @@
 //!
 //! Prints `ready` once it listens, and on SIGTERM what the stack counted.
 
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,6 +53,16 @@ fn options() -> Options {
         }
     }
     options
+}
+
+/// A seed that nobody else knows, for a stack that faces a network: drawn from the keys that
+/// the standard library takes from the system for its hash tables.
+fn seed() -> [u8; 32] {
+    let mut seed = [0u8; 32];
+    for (index, part) in seed.chunks_exact_mut(8).enumerate() {
+        part.copy_from_slice(&RandomState::new().hash_one(index).to_le_bytes());
+    }
+    seed
 }
 
 /// Accepts connections for as long as the listener lives and gives each to a task of `serve`.
@@ -146,7 +157,7 @@ async fn main() -> io::Result<()> {
     assert_eq!(options.queues, 1, "only Linux gives an interface several queues");
     let (device, queues) = builder.build()?;
     let clock = Clock::real();
-    let stack = Stack::builder().clock(clock.clone()).build(clock.now());
+    let stack = Stack::builder(seed()).clock(clock.clone()).build(clock.now());
     let interface = stack
         .add_interface(Interface::ip().mtu(device.mtu()? as usize).ports(queues.len()).offload(tcpip::xtun::offload(&device)))
         .map_err(io::Error::from)?;

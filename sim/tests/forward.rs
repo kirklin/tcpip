@@ -30,7 +30,7 @@ struct Router {
 
 impl Router {
     fn new(near: InterfaceBuilder, far: InterfaceBuilder) -> Router {
-        let stack = Stack::builder().seed([4; 32]).build(Instant::ZERO);
+        let stack = Stack::builder([4; 32]).build(Instant::ZERO);
         let near = stack.add_interface(near.forwarding(true)).unwrap();
         near.add_address("10.0.0.1/24".parse().unwrap()).unwrap();
         near.add_address("fd00::1/64".parse().unwrap()).unwrap();
@@ -132,7 +132,7 @@ fn what_cannot_be_passed_on_is_dropped_and_its_sender_told() {
     assert_eq!(router.drops(DropReason::NotLocal), 4);
     assert!(router.answered().is_empty() && router.passed_on().is_empty());
     // An interface that does not pass packets on drops what is not for the stack.
-    let stack = Stack::builder().build(Instant::ZERO);
+    let stack = Stack::builder([0; 32]).build(Instant::ZERO);
     let interface = stack.add_interface(Interface::ip()).unwrap();
     interface.add_address("10.0.0.1/24".parse().unwrap()).unwrap();
     stack.add_route("0.0.0.0/0".parse().unwrap(), Route::through(&interface)).unwrap();

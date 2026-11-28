@@ -402,7 +402,7 @@ fn an_interface_that_stands_in_for_prefixes_answers_for_their_addresses() {
 
 #[test]
 fn an_ipv4_address_is_probed_and_announced_before_it_is_used() {
-    let mut script = Script::with_stack(tcpip::Stack::builder().seed([7; 32]), Interface::ethernet(OWN));
+    let mut script = Script::with_stack(tcpip::Stack::builder([7; 32]), Interface::ethernet(OWN));
     let own: IpAddr = Script::local_v4();
     assert_eq!(script.interface.address_status(own), Some(AddressStatus::Tentative));
     assert!(!script.interface.addresses().iter().any(|prefix| prefix.addr() == own));
@@ -451,7 +451,7 @@ fn an_ipv4_address_is_probed_and_announced_before_it_is_used() {
 #[test]
 fn an_address_that_another_host_has_is_not_used() {
     for by_probe in [false, true] {
-        let mut script = Script::with_stack(tcpip::Stack::builder().seed([8; 32]), Interface::ethernet(OWN));
+        let mut script = Script::with_stack(tcpip::Stack::builder([8; 32]), Interface::ethernet(OWN));
         script.sleep(Duration::from_millis(1100));
         // Another host answers that it has the address, or is asking for it too.
         let other = if by_probe {
@@ -477,7 +477,7 @@ fn an_address_that_another_host_has_is_not_used() {
 
 #[test]
 fn an_ipv6_address_is_asked_for_before_it_is_used() {
-    let mut script = Script::with_stack(tcpip::Stack::builder().seed([9; 32]), Interface::ethernet(OWN));
+    let mut script = Script::with_stack(tcpip::Stack::builder([9; 32]), Interface::ethernet(OWN));
     let own: Ipv6Addr = Script::LOCAL_V6.parse().unwrap();
     assert_eq!(script.interface.address_status(own.into()), Some(AddressStatus::Tentative));
     script.run_until(Instant::from_secs(3));
@@ -520,7 +520,7 @@ fn an_ipv6_address_is_asked_for_before_it_is_used() {
 
 #[test]
 fn a_question_of_its_own_that_the_link_brings_back_is_no_other_host() {
-    let mut script = Script::with_stack(tcpip::Stack::builder().seed([10; 32]), Interface::ethernet(OWN));
+    let mut script = Script::with_stack(tcpip::Stack::builder([10; 32]), Interface::ethernet(OWN));
     let own: Ipv6Addr = Script::LOCAL_V6.parse().unwrap();
     script.sleep(Duration::from_millis(100));
     // A bridge sends the interface's own question back to it, from its own hardware address.
@@ -585,7 +585,7 @@ fn a_question_from_an_address_no_host_can_have_is_not_answered() {
 #[test]
 fn an_ipv6_address_that_another_host_has_is_not_used() {
     for by_question in [false, true] {
-        let mut script = Script::with_stack(tcpip::Stack::builder().seed([10; 32]), Interface::ethernet(OWN));
+        let mut script = Script::with_stack(tcpip::Stack::builder([10; 32]), Interface::ethernet(OWN));
         let own: Ipv6Addr = Script::LOCAL_V6.parse().unwrap();
         script.sleep(Duration::from_millis(1100));
         let group = ndp::solicited_node(own);

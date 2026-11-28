@@ -16,7 +16,7 @@ A TCP/IP stack in user space for Rust: packets in, sockets out.
 async fn example(seed: [u8; 32]) -> std::io::Result<()> {
     let (device, queues) = xtun::Tun::builder().address("10.0.0.1/24".parse().unwrap()).build()?;
     let clock = tcpip::Clock::real();
-    let stack = tcpip::Stack::builder().seed(seed).clock(clock.clone()).build(clock.now());
+    let stack = tcpip::Stack::builder(seed).clock(clock.clone()).build(clock.now());
     let interface = stack.add_interface(tcpip::Interface::ip().mtu(device.mtu()? as usize).ports(queues.len()).offload(tcpip::xtun::offload(&device)))?;
     interface.add_address("10.0.0.2/24".parse().unwrap())?;
     stack.add_route("0.0.0.0/0".parse().unwrap(), tcpip::Route::through(&interface))?;

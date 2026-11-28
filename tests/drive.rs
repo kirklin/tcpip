@@ -114,7 +114,7 @@ impl Write for ToChannel {
 /// A stack on the machine's clock with the address `10.9.0.<host>/24`.
 fn host(host: u8) -> (Stack, Interface) {
     let clock = Clock::real();
-    let stack = Stack::builder().seed([host; 32]).clock(clock.clone()).build(clock.now());
+    let stack = Stack::builder([host; 32]).clock(clock.clone()).build(clock.now());
     let interface = stack.add_interface(Interface::ip()).unwrap();
     interface.add_address(format!("10.9.0.{host}/24").parse().unwrap()).unwrap();
     stack.add_route("0.0.0.0/0".parse().unwrap(), Route::through(&interface)).unwrap();
@@ -296,7 +296,7 @@ async fn a_timer_set_by_a_socket_call_wakes_the_driving_task() {
     // The peer never answers: only the retransmission timer, set by the call that opens the
     // connection, can end it. The task that drives the port has nothing else to wake it.
     let clock = Clock::real();
-    let stack = Stack::builder().clock(clock.clone()).build(clock.now());
+    let stack = Stack::builder([3; 32]).clock(clock.clone()).build(clock.now());
     let interface = stack.add_interface(Interface::ip()).unwrap();
     interface.add_address("10.9.0.1/24".parse().unwrap()).unwrap();
     let (nowhere, mut swallowed) = unbounded_channel();

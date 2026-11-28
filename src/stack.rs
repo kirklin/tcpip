@@ -434,13 +434,6 @@ impl Builder {
         self
     }
 
-    /// What every random choice of the stack derives from. A stack that faces a network needs a
-    /// seed that nobody else knows; a simulation gives the same seed to get the same run.
-    pub fn seed(mut self, seed: [u8; 32]) -> Builder {
-        self.seed = seed;
-        self
-    }
-
     /// How much memory the queues of the stack may hold in all; 256 MiB unless set.
     pub fn memory_limit(mut self, bytes: u64) -> Builder {
         self.memory_limit = bytes;
@@ -694,10 +687,12 @@ impl std::fmt::Debug for Stack {
 }
 
 impl Stack {
-    /// A stack with a seed of zeros, a memory limit of 256 MiB and 64 shards, to be changed
-    /// before it is built.
-    pub fn builder() -> Builder {
-        Builder { seed: [0; 32], memory_limit: 256 << 20, shards: 64, connections: 262_144, let_go: 16_384, clock: None, probe: None }
+    /// A stack whose random choices all derive from `seed`, with a memory limit of 256 MiB and
+    /// 64 shards, to be changed before it is built. The sequence numbers, the cookies and the
+    /// keys of the hash tables follow from the seed: a stack that faces a network needs one
+    /// that nobody else knows, and a simulation gives the same one to get the same run.
+    pub fn builder(seed: [u8; 32]) -> Builder {
+        Builder { seed, memory_limit: 256 << 20, shards: 64, connections: 262_144, let_go: 16_384, clock: None, probe: None }
     }
 
     /// Adds an interface.

@@ -82,7 +82,7 @@ impl Probe for Log {
 #[test]
 fn a_probe_is_told_what_happens_to_a_connection() {
     let log = Arc::new(Log::default());
-    let mut script = Script::with_stack(Stack::builder().seed([3; 32]).probe(log.clone()), Interface::ip());
+    let mut script = Script::with_stack(Stack::builder([3; 32]).probe(log.clone()), Interface::ip());
     let options = TcpOptions { congestion: tcpip::tcp::Algorithm::Reno, ..TcpOptions::default() };
     let listener = script.stack.tcp_listen(Local::Port(80), ListenOptions { connection: options, ..ListenOptions::default() }).unwrap();
     let mut peer = Peer::v4(80);
@@ -159,7 +159,7 @@ fn every_layer_counts_what_passes_through_it() {
 
 #[test]
 fn connections_that_nobody_holds_any_more_are_no_more_than_the_stack_may_have() {
-    let mut script = Script::with_stack(Stack::builder().seed([5; 32]).max_closed_connections(3), Interface::ip());
+    let mut script = Script::with_stack(Stack::builder([5; 32]).max_closed_connections(3), Interface::ip());
     let listener = script.stack.tcp_listen(Local::Port(80), ListenOptions::default()).unwrap();
     let mut peers: Vec<Peer> = (0..5).map(|index| Peer::new(&format!("10.0.0.2:{}", 40_000 + index), "10.0.0.1:80")).collect();
     // Five connections whose applications close them and let go; the peers never answer

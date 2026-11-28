@@ -52,7 +52,7 @@ struct World {
 impl World {
     fn new(choice: u8) -> World {
         let now = Instant::ZERO;
-        let stack = Stack::builder().seed([choice; 32]).memory_limit(LIMIT).shards(2).build(now);
+        let stack = Stack::builder([choice; 32]).memory_limit(LIMIT).shards(2).build(now);
         let mut builder = Interface::ethernet(OWN).conflict_detection(choice & 1 == 0).accept_router_advertisements(choice & 2 != 0);
         if choice & 4 != 0 {
             builder = builder.any_address(true).proxy(["192.0.2.0/24".parse().unwrap(), "2001:db8::/64".parse().unwrap()]);

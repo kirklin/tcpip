@@ -326,7 +326,7 @@ fn replies_follow_the_routes() {
 
 #[test]
 fn a_stack_without_a_route_says_so() {
-    let stack = tcpip::Stack::builder().build(tcpip::Instant::ZERO);
+    let stack = tcpip::Stack::builder([0; 32]).build(tcpip::Instant::ZERO);
     assert_eq!(stack.route("8.8.8.8".parse().unwrap()).err(), Some(Error::NetworkUnreachable));
     let interface = stack.add_interface(Interface::ip()).unwrap();
     stack.add_route("0.0.0.0/0".parse().unwrap(), Route::through(&interface)).unwrap();

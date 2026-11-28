@@ -12,7 +12,7 @@ use tcpip_sim::{Link, World};
 /// A stack with one interface that `builder` describes, the address `10.1.0.<host>/24` and a
 /// seed of its own.
 fn host(host: u8, builder: InterfaceBuilder) -> (Stack, Interface) {
-    let stack = Stack::builder().seed([host; 32]).build(Instant::ZERO);
+    let stack = Stack::builder([host; 32]).build(Instant::ZERO);
     let interface = stack.add_interface(builder).unwrap();
     interface.add_address(format!("10.1.0.{host}/24").parse().unwrap()).unwrap();
     stack.add_route("0.0.0.0/0".parse().unwrap(), Route::through(&interface)).unwrap();
@@ -365,7 +365,7 @@ fn two_hosts_on_an_ethernet_find_each_other() {
 fn hosts_that_are_given_one_address_do_not_both_use_it() {
     let own = |host: u8| Interface::ethernet(Address([2, 0, 0, 0, 0, host]));
     let build = |seed: u8, host: u8| {
-        let stack = Stack::builder().seed([seed; 32]).build(Instant::ZERO);
+        let stack = Stack::builder([seed; 32]).build(Instant::ZERO);
         let interface = stack.add_interface(own(host)).unwrap();
         (stack, interface)
     };

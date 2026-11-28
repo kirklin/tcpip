@@ -205,7 +205,7 @@ fn the_send_buffer_holds_two_congestion_windows() {
 fn a_write_takes_no_more_than_the_stack_has_left() {
     // A stack that may count 100,000 bytes, 60,000 of them taken by a connection whose
     // application does not read.
-    let mut script = Script::with_stack(Stack::builder().memory_limit(100_000), Interface::ip());
+    let mut script = Script::with_stack(Stack::builder([0; 32]).memory_limit(100_000), Interface::ip());
     let (mut hoarder, _hoard) = open(&mut script, 80, 40_000, TcpOptions::default());
     send(&mut script, &mut hoarder, 60_000);
     while script.next_sent().is_some() {}
@@ -243,7 +243,7 @@ fn a_write_takes_no_more_than_the_stack_has_left() {
 fn a_stack_that_is_short_of_memory_gives_up_what_waits_behind_gaps() {
     // A stack that may count 100,000 bytes, three quarters of them taken by one connection
     // whose application does not read.
-    let mut script = Script::with_stack(Stack::builder().memory_limit(100_000), Interface::ip());
+    let mut script = Script::with_stack(Stack::builder([0; 32]).memory_limit(100_000), Interface::ip());
     let (mut hoarder, hoard) = open(&mut script, 80, 40_000, TcpOptions::default());
     send(&mut script, &mut hoarder, 60_000);
     send(&mut script, &mut hoarder, 16_000);

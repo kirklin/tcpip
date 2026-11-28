@@ -207,7 +207,7 @@ impl Net {
         let builder = builder.wintun(std::env::var_os("XTUN_WINTUN").expect("XTUN_WINTUN names wintun.dll"));
         let (device, queues) = builder.build().expect("an interface: these tests run as root");
         let clock = Clock::real();
-        let stack = Stack::builder().seed([subnet; 32]).clock(clock.clone()).build(clock.now());
+        let stack = Stack::builder([subnet; 32]).clock(clock.clone()).build(clock.now());
         let mtu = device.mtu().unwrap() as usize;
         let interface = stack.add_interface(Interface::ip().mtu(mtu).ports(queues.len()).offload(tcpip::xtun::offload(&device))).unwrap();
         interface.add_address(format!("{ours}/{prefix}").parse().unwrap()).unwrap();
@@ -710,7 +710,7 @@ async fn the_kernel_and_the_stack_are_two_hosts_on_an_ethernet() {
     let builder = xtun::Tap::builder().name(name).address("10.88.20.1/24".parse().unwrap()).address("fd88:14::1/64".parse().unwrap()).offload(false);
     let (device, queues) = builder.build().expect("an interface: these tests run as root");
     let clock = Clock::real();
-    let stack = Stack::builder().seed([20; 32]).clock(clock.clone()).build(clock.now());
+    let stack = Stack::builder([20; 32]).clock(clock.clone()).build(clock.now());
     let advertised = RouterAdvertisements { prefixes: vec!["fd88:15::/64".parse().unwrap()], ..RouterAdvertisements::default() };
     let own = Address([2, 0, 0, 0x88, 0, 2]);
     let interface = stack.add_interface(Interface::ethernet(own).mtu(device.mtu().unwrap() as usize).ports(queues.len()).router_advertisements(advertised)).unwrap();

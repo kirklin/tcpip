@@ -151,7 +151,7 @@ mod tests {
 
     #[test]
     fn a_send_buffer_that_another_writer_has_filled_takes_nothing() {
-        let stack = Stack::builder().seed([9; 32]).build(Instant::ZERO);
+        let stack = Stack::builder([9; 32]).build(Instant::ZERO);
         let options = ListenOptions { connection: TcpOptions { receive_buffer: (4096, 4096), ..TcpOptions::default() }, ..ListenOptions::default() };
         let _listener = stack.tcp_listen(Local::Port(80), options).unwrap();
         let client = stack.tcp_connect(None, "127.0.0.1:80".parse().unwrap(), TcpOptions { send_buffer: (2048, 2048), ..TcpOptions::default() }).into_stream().unwrap();

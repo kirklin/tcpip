@@ -53,7 +53,7 @@ impl Script {
 
     /// The same, with a stack that derives its random choices from `seed`.
     pub fn with_seed(seed: [u8; 32], builder: InterfaceBuilder) -> Script {
-        Script::with_stack(Stack::builder().seed(seed), builder)
+        Script::with_stack(Stack::builder(seed), builder)
     }
 
     /// The same, with the stack that `stack` describes.

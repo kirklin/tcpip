@@ -150,7 +150,7 @@ const BEHIND: &str = "10.1.0.9";
 impl World {
     fn new() -> World {
         let now = Instant::ZERO;
-        let stack = Stack::builder().seed([9; 32]).memory_limit(LIMIT).shards(4).max_connections(64).max_closed_connections(8).build(now);
+        let stack = Stack::builder([9; 32]).memory_limit(LIMIT).shards(4).max_connections(64).max_closed_connections(8).build(now);
         let interface = stack.add_interface(Interface::ip().any_address(true)).unwrap();
         interface.add_address(format!("{LOCAL}/24").parse().unwrap()).unwrap();
         stack.add_route("0.0.0.0/0".parse().unwrap(), Route::through(&interface)).unwrap();
