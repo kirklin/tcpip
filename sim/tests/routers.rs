@@ -65,8 +65,7 @@ fn an_interface_that_advertises_tells_the_hosts_on_its_link() {
             target_link: None,
             mtu: Some(1400),
             prefixes: [ndp::PrefixInformation { prefix: v6("fd00::"), prefix_len: 64, on_link: true, autonomous: true, valid_lifetime: 2_592_000, preferred_lifetime: 604_800 }].into_iter().collect(),
-            dns: [v6("fd00::53")].into_iter().collect(),
-            dns_lifetime: 1800,
+            dns: [ndp::DnsServers { lifetime: 1800, servers: [v6("fd00::53")].into_iter().collect() }].into_iter().collect(),
         },
     };
     assert!(sent.iter().all(|(_, src, dst, message)| *src == own && *dst == v6("ff02::1") && *message == expected), "{sent:?}");
@@ -159,8 +158,7 @@ fn a_host_makes_its_addresses_and_finds_its_way_out_from_an_advertisement() {
     let mut script = host(2);
     script.inject(&advert(1800, 86_400, 3600, |options| {
         options.mtu = Some(1400);
-        options.dns = [v6("2001:db8:1::53")].into_iter().collect();
-        options.dns_lifetime = 600;
+        options.dns = [ndp::DnsServers { lifetime: 600, servers: [v6("2001:db8:1::53")].into_iter().collect() }].into_iter().collect();
     }));
     // Two addresses in the prefix: one that stays the same, and one that changes.
     let addresses = made(&script);
@@ -213,6 +211,24 @@ fn a_host_makes_its_addresses_and_finds_its_way_out_from_an_advertisement() {
 }
 
 #[test]
+fn each_option_of_dns_servers_says_how_long_its_own_last() {
+    let mut script = host(7);
+    script.inject(&advert(1800, 86_400, 3600, |options| {
+        options.dns = [
+            ndp::DnsServers { lifetime: 600, servers: [v6("2001:db8:1::53")].into_iter().collect() },
+            ndp::DnsServers { lifetime: 60, servers: [v6("2001:db8:1::54")].into_iter().collect() },
+        ]
+        .into_iter()
+        .collect();
+    }));
+    assert_eq!(script.interface.dns_servers(), [v6("2001:db8:1::53"), v6("2001:db8:1::54")]);
+    script.sleep(Duration::from_secs(61));
+    assert_eq!(script.interface.dns_servers(), [v6("2001:db8:1::53")]);
+    script.sleep(Duration::from_secs(540));
+    assert!(script.interface.dns_servers().is_empty());
+}
+
+#[test]
 fn the_addresses_a_host_made_last_as_long_as_the_prefix_says() {
     let mut script = host(4);
     script.inject(&advert(1800, 7200 + 600, 600, |_| {}));
@@ -251,8 +267,7 @@ fn a_host_learns_no_more_from_advertisements_than_a_link_has() {
         let options = ndp::Options {
             source_link: Some(mac),
             prefixes: prefixes.collect(),
-            dns: (0..4).map(|index| Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, router, 0x53 + index)).collect(),
-            dns_lifetime: 600,
+            dns: [ndp::DnsServers { lifetime: 600, servers: (0..4).map(|index| Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, router, 0x53 + index)).collect() }].into_iter().collect(),
             ..ndp::Options::default()
         };
         let message = ndp::Message::RouterAdvert { hop_limit: 64, managed: false, other: false, lifetime: 1800, reachable_time: 0, retransmit_time: 0, options };

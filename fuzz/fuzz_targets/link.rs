@@ -170,8 +170,7 @@ fn run(input: &[u8]) {
                         source_link: Some(hardware(a >> 2)),
                         mtu: (a & 4 != 0).then_some(u32::from(lifetime)),
                         prefixes: [prefix].into_iter().collect(),
-                        dns: [v6(a >> 4)].into_iter().collect(),
-                        dns_lifetime: u32::from(lifetime),
+                        dns: [ndp::DnsServers { lifetime: u32::from(lifetime), servers: [v6(a >> 4)].into_iter().collect() }].into_iter().collect(),
                         ..ndp::Options::default()
                     };
                     ndp::Message::RouterAdvert { hop_limit: a, managed: false, other: false, lifetime, reachable_time: 0, retransmit_time: 0, options }

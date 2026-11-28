@@ -29,6 +29,15 @@ pub struct PrefixInformation {
     pub preferred_lifetime: u32,
 }
 
+/// Recursive DNS servers that a router announces in one option (RFC 8106, section 5.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DnsServers {
+    /// For how many seconds they may be used.
+    pub lifetime: u32,
+    /// The servers: one at least.
+    pub servers: SmallVec<[Ipv6Addr; 2]>,
+}
+
 /// The options of a message.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
@@ -40,10 +49,9 @@ pub struct Options {
     pub mtu: Option<u32>,
     /// The prefixes of the link.
     pub prefixes: SmallVec<[PrefixInformation; 2]>,
-    /// Recursive DNS servers.
-    pub dns: SmallVec<[Ipv6Addr; 2]>,
-    /// For how many seconds the DNS servers may be used.
-    pub dns_lifetime: u32,
+    /// Recursive DNS servers, an option at a time: each option says for how long its own
+    /// may be used.
+    pub dns: SmallVec<[DnsServers; 1]>,
 }
 
 const SOURCE_LINK: u8 = 1;
@@ -83,8 +91,8 @@ impl Options {
                     });
                 }
                 (DNS, len) if len >= 24 && len % 16 == 8 => {
-                    options.dns_lifetime = get32(option, 4);
-                    options.dns.extend(option[8..].as_chunks::<16>().0.iter().map(|server| get_v6(server, 0)));
+                    let servers = option[8..].as_chunks::<16>().0.iter().map(|server| get_v6(server, 0)).collect();
+                    options.dns.push(DnsServers { lifetime: get32(option, 4), servers });
                 }
                 _ => {}
             }
@@ -114,11 +122,12 @@ impl Options {
             out.extend_from_slice(&[0; 4]);
             out.extend_from_slice(&prefix.prefix.octets());
         }
-        if !self.dns.is_empty() {
-            assert!(self.dns.len() <= 127, "{} servers do not fit into one option", self.dns.len());
-            out.extend_from_slice(&[DNS, 1 + 2 * self.dns.len() as u8, 0, 0]);
-            out.extend_from_slice(&self.dns_lifetime.to_be_bytes());
-            for server in &self.dns {
+        for announced in &self.dns {
+            let count = announced.servers.len();
+            assert!((1..=127).contains(&count), "{count} servers do not make one option");
+            out.extend_from_slice(&[DNS, 1 + 2 * count as u8, 0, 0]);
+            out.extend_from_slice(&announced.lifetime.to_be_bytes());
+            for server in &announced.servers {
                 out.extend_from_slice(&server.octets());
             }
         }
@@ -281,17 +290,19 @@ mod tests {
 
     #[test]
     fn a_router_advertisement_carries_what_a_link_needs() {
-        let mut options = Options { source_link: Some(Address([2, 0, 0, 0, 0, 1])), mtu: Some(1400), dns_lifetime: 600, ..Options::default() };
+        let mut options = Options { source_link: Some(Address([2, 0, 0, 0, 0, 1])), mtu: Some(1400), ..Options::default() };
         options.prefixes.push(PrefixInformation { prefix: "fd00:1::".parse().unwrap(), prefix_len: 64, on_link: true, autonomous: true, valid_lifetime: 86_400, preferred_lifetime: 14_400 });
-        options.dns.push("fd00:1::53".parse().unwrap());
-        options.dns.push("fd00:1::54".parse().unwrap());
+        options.dns.push(DnsServers { lifetime: 600, servers: ["fd00:1::53".parse().unwrap(), "fd00:1::54".parse().unwrap()].into_iter().collect() });
+        // Another option with servers for another time.
+        options.dns.push(DnsServers { lifetime: 60, servers: ["fd00:1::55".parse().unwrap()].into_iter().collect() });
         let message = Message::RouterAdvert { hop_limit: 64, managed: false, other: true, lifetime: 1800, reachable_time: 30_000, retransmit_time: 1_000, options };
         let mut out = Vec::new();
         message.emit(&mut out);
-        assert_eq!(out.len(), 16 + 8 + 8 + 32 + 40);
+        assert_eq!(out.len(), 16 + 8 + 8 + 32 + 40 + 24);
         assert_eq!(&out[..8], &[134, 0, 0, 0, 64, 0x40, 0x07, 0x08]);
         assert_eq!(&out[32..36], &[3, 4, 64, 0xc0]);
-        assert_eq!(&out[64..68], &[25, 5, 0, 0]);
+        assert_eq!(&out[64..72], &[25, 5, 0, 0, 0, 0, 0x02, 0x58]);
+        assert_eq!(&out[104..112], &[25, 3, 0, 0, 0, 0, 0, 60]);
         assert_eq!(Message::parse(&out), Ok(Some(message)));
     }
 
@@ -325,16 +336,14 @@ mod tests {
         let prefix = (any::<u128>(), 0u8..=128, any::<bool>(), any::<bool>(), any::<u32>(), any::<u32>()).prop_map(|(prefix, prefix_len, on_link, autonomous, valid_lifetime, preferred_lifetime)| {
             PrefixInformation { prefix: Ipv6Addr::from(prefix), prefix_len, on_link, autonomous, valid_lifetime, preferred_lifetime }
         });
-        (any::<Option<[u8; 6]>>(), any::<Option<[u8; 6]>>(), any::<Option<u32>>(), prop::collection::vec(prefix, 0..3), prop::collection::vec(any::<u128>(), 0..3), any::<u32>()).prop_map(
-            |(source, target, mtu, prefixes, dns, lifetime)| Options {
-                source_link: source.map(Address),
-                target_link: target.map(Address),
-                mtu,
-                prefixes: prefixes.into_iter().collect(),
-                dns_lifetime: if dns.is_empty() { 0 } else { lifetime },
-                dns: dns.into_iter().map(Ipv6Addr::from).collect(),
-            },
-        )
+        let dns = (any::<u32>(), prop::collection::vec(any::<u128>(), 1..3)).prop_map(|(lifetime, servers)| DnsServers { lifetime, servers: servers.into_iter().map(Ipv6Addr::from).collect() });
+        (any::<Option<[u8; 6]>>(), any::<Option<[u8; 6]>>(), any::<Option<u32>>(), prop::collection::vec(prefix, 0..3), prop::collection::vec(dns, 0..3)).prop_map(|(source, target, mtu, prefixes, dns)| Options {
+            source_link: source.map(Address),
+            target_link: target.map(Address),
+            mtu,
+            prefixes: prefixes.into_iter().collect(),
+            dns: dns.into_iter().collect(),
+        })
     }
 
     fn message() -> impl Strategy<Value = Message> {

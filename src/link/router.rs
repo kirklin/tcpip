@@ -181,16 +181,10 @@ fn advertise_to(context: &mut Context<'_>, iface: &Arc<Iface>, advertised: &Rout
         }),
         IpAddr::V4(_) => None,
     });
-    let options = ndp::Options {
-        source_link: iface.link_address(),
-        target_link: None,
-        mtu: advertised.mtu,
-        prefixes: prefixes.collect(),
-        dns: advertised.dns.iter().copied().collect(),
-        // For three times as long as the longest wait for the next advertisement (RFC 8106,
-        // section 5.1).
-        dns_lifetime: (3 * MAX_INTERVAL).as_secs() as u32,
-    };
+    // The servers, for three times as long as the longest wait for the next advertisement
+    // (RFC 8106, section 5.1).
+    let dns = advertised.dns.chunks(127).map(|servers| ndp::DnsServers { lifetime: (3 * MAX_INTERVAL).as_secs() as u32, servers: servers.iter().copied().collect() });
+    let options = ndp::Options { source_link: iface.link_address(), target_link: None, mtu: advertised.mtu, prefixes: prefixes.collect(), dns: dns.collect() };
     let message = ndp::Message::RouterAdvert {
         hop_limit: advertised.hop_limit,
         managed: advertised.managed,
@@ -358,10 +352,13 @@ fn advertised(context: &mut Context<'_>, packet: &Packet<'_>, hop_limit: u8, lif
     if lifetime > 0 && routers.routers.len() < MAX_ROUTERS {
         routers.routers.push((router, now + Duration::from_secs(u64::from(lifetime))));
     }
-    for server in &options.dns {
-        routers.dns.retain(|(known, _)| known != server);
-        if options.dns_lifetime > 0 && routers.dns.len() < MAX_DNS {
-            routers.dns.push((*server, after(now, options.dns_lifetime)));
+    // Each option says for how long its own servers may be used.
+    for announced in &options.dns {
+        for server in &announced.servers {
+            routers.dns.retain(|(known, _)| known != server);
+            if announced.lifetime > 0 && routers.dns.len() < MAX_DNS {
+                routers.dns.push((*server, after(now, announced.lifetime)));
+            }
         }
     }
     let mut to_make = Vec::new();
