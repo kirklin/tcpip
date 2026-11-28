@@ -522,6 +522,8 @@ fn from_cookie(context: &mut Context<'_>, shard: &mut Shard, index: usize, segme
     conn.snd.nxt = 1;
     conn.snd.records.sent(0, 1, now, Stamp::default());
     conn.snd.records.resent(0, 1, now, Stamp::default());
+    // That answer acknowledged the SYN.
+    conn.ack.sent = 1;
     context.inner.connections.fetch_add(1, Ordering::Relaxed);
     context.inner.stats.tcp.connections_accepted.fetch_add(1, Ordering::Relaxed);
     context.inner.stats.tcp.cookies_accepted.fetch_add(1, Ordering::Relaxed);

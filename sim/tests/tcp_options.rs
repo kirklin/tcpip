@@ -185,6 +185,42 @@ fn a_segment_with_an_old_timestamp_is_dropped() {
 }
 
 #[test]
+fn a_segment_without_a_timestamp_is_dropped_once_both_ends_use_them() {
+    let (mut script, mut peer, stream) = Script::established_with(ListenOptions::default(), |peer| peer.timestamps = true);
+    let mut bare = peer.segment(&script, ACK | PSH, b"no stamp");
+    bare.options.timestamp = None;
+    script.inject(&bare.build());
+    script.expect_nothing();
+    assert_eq!((script.stack.stats().dropped(DropReason::TransportHeader), script.read(&stream).len()), (1, 0));
+    // A reset needs none.
+    let reset = peer.segment(&script, Flags::RST, b"");
+    assert_eq!(reset.options.timestamp, None);
+    script.inject(&reset.build());
+    assert_eq!(stream.info().state, State::Closed);
+}
+
+#[test]
+fn after_a_long_silence_the_timestamp_of_the_peer_is_taken_whatever_it_is() {
+    let (mut script, mut peer, stream) = Script::established_with(ListenOptions::default(), |peer| peer.timestamps = true);
+    // Twenty-five days pass; the peer's clock has started over meanwhile.
+    script.sleep(Duration::from_secs(25 * 24 * 3600));
+    let mut restarted = peer.segment(&script, ACK | PSH, b"again");
+    let stamp = peer.ts_recent;
+    restarted.options.timestamp = Some((7, stamp));
+    script.inject(&restarted.build());
+    peer.seq = peer.seq.wrapping_add(5);
+    let ack = peer.expect(&mut script);
+    assert_eq!((ack.ack, ack.options.timestamp.unwrap().1), (peer.seq, 7), "the new timestamp is echoed");
+    assert_eq!(script.read(&stream), b"again");
+    // From then on the latest one counts again.
+    let mut next = peer.segment(&script, ACK | PSH, b"on");
+    next.options.timestamp = Some((8, stamp));
+    script.inject(&next.build());
+    peer.seq = peer.seq.wrapping_add(2);
+    assert_eq!(peer.expect(&mut script).options.timestamp.unwrap().1, 8);
+}
+
+#[test]
 fn a_segment_older_by_one_tick_is_taken() {
     let (mut script, mut peer, stream) = Script::established_with(ListenOptions::default(), |peer| peer.timestamps = true);
     script.sleep(ms(1000));

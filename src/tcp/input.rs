@@ -279,6 +279,12 @@ fn synchronized(context: &mut Context<'_>, conn: &mut Tcb, mut seg: Segment) {
     // its FIN, again.
     let again = seq_len > 0 && end <= nxt && !rst;
 
+    // Once the two ends have agreed on timestamps, every segment but a reset carries one
+    // (RFC 7323, section 3.2).
+    if conn.ts.is_some() && seg.options.timestamp.is_none() && !rst {
+        return context.dropped(DropReason::TransportHeader);
+    }
+
     // A timestamp older than the latest one that was taken: a segment from before a wrap of
     // the sequence numbers, or one that arrives after segments the peer sent later (RFC 7323,
     // section 5.3). One that is older by a single tick is taken, as Linux takes it: a peer
@@ -419,9 +425,10 @@ fn synchronized(context: &mut Context<'_>, conn: &mut Tcb, mut seg: Segment) {
     }
 
     // The timestamp to echo: that of the segment that holds the last byte acknowledged
-    // (RFC 7323, section 4.3).
+    // (RFC 7323, section 4.3). After a long silence the latest one is not known any more,
+    // and whatever comes is taken (RFC 7323, section 5.5).
     if let (Some(ts), Some((value, _))) = (&mut conn.ts, seg.options.timestamp)
-        && !before(value, ts.recent)
+        && (!before(value, ts.recent) || now.since(ts.recent_at) >= TIMESTAMP_AGE)
         && start <= conn.ack.sent as i64
     {
         ts.recent = value;
