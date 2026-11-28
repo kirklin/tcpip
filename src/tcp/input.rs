@@ -409,6 +409,10 @@ fn synchronized(context: &mut Context<'_>, conn: &mut Tcb, mut seg: Segment) {
             if conn.snd.wnd > 0 {
                 conn.timers.persist = None;
                 conn.snd.probes = 0;
+                // The window has opened on data that waited for it: that wait is over.
+                if conn.snd.records.is_empty() {
+                    conn.snd.stalled_since = None;
+                }
             }
         }
         recovery::on_ack(context, conn, ack, &seg, window_changed, conn.ecn && flags.contains(Flags::ECE));

@@ -171,6 +171,42 @@ fn may_7_the_oldest_data_goes_again_beyond_a_closed_window() {
     assert_eq!((again.len(), again[0].data.len()), (1, 1000));
 }
 
+#[test]
+fn a_fin_waits_for_a_closed_window() {
+    let (mut script, mut peer, stream) = Script::established();
+    script.write(&stream, b"data");
+    sent(&mut script, &mut peer);
+    // Everything is taken, and the window closes.
+    peer.window = 0;
+    peer.send(&mut script, ACK, b"");
+    stream.try_shutdown().unwrap();
+    script.collect();
+    script.expect_nothing();
+    // The window is probed; once it opens, the FIN goes.
+    script.sleep(ms(200));
+    let probe = peer.expect(&mut script);
+    assert_eq!((probe.flags, probe.data.len()), (ACK, 0));
+    peer.window = 65_535;
+    peer.send(&mut script, ACK, b"");
+    let fin = peer.expect(&mut script);
+    assert_eq!(fin.flags, ACK | Flags::FIN);
+    assert_eq!(stream.info().state, State::FinWait1);
+}
+
+#[test]
+fn a_window_that_stays_closed_ends_the_connection_after_the_user_timeout() {
+    let (mut script, mut peer, stream) = closed_window();
+    stream.set_user_timeout(Some(secs(30))).unwrap();
+    // Every probe is answered: the peer is there, and its window stays closed.
+    for _ in 0..60 {
+        script.sleep(secs(1));
+        for _ in sent(&mut script, &mut peer) {
+            peer.send(&mut script, ACK, b"");
+        }
+    }
+    assert_eq!(stream.try_recv().err(), Some(Error::TimedOut));
+}
+
 /// A connection whose peer has closed its window while the stack has data to send.
 fn closed_window() -> (Script, Peer, TcpStream) {
     let (mut script, mut peer, stream) = Script::established();

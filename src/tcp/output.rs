@@ -536,6 +536,11 @@ fn next_new(conn: &mut Tcb, urgency: Urgency, most: u64) -> (Option<Load>, bool)
             }
         }
     }
+    // A FIN by itself takes a place in the peer's window as a byte would; the congestion
+    // window does not hold it back, as Linux has it.
+    if available == 0 && window_room == 0 && !urgency.beyond_window {
+        return (None, false);
+    }
     // The FIN rides on the segment that carries the last byte.
     let fin = fin_waits && len == available;
     (Some(Load { start: snd.nxt, len, syn: false, fin, again: false }), false)
@@ -678,13 +683,15 @@ pub(crate) fn run(context: &mut Context<'_>, conn: &mut Tcb) {
                 let room = window - in_flight;
                 let mut len = (data_end - data_start).min(most).min((room - room % mss).max(mss));
                 // What goes again stays within the window the peer has left open (RFC 9293,
-                // section 3.8.6.1). Only the oldest outstanding data goes beyond it, as a
-                // probe of a window that has closed on it.
+                // section 3.8.6.1). Only the oldest outstanding data goes beyond it, one
+                // packet as a probe of a window that has closed on it.
                 let room = (conn.snd.una + conn.snd.wnd).saturating_sub(data_start);
                 if conn.is_synchronized() && len > room {
                     if room > 0 {
                         len = room;
-                    } else if start != conn.snd.una {
+                    } else if start == conn.snd.una {
+                        len = len.min(mss);
+                    } else {
                         break;
                     }
                 }
@@ -886,10 +893,11 @@ pub(crate) fn expired(context: &mut Context<'_>, conn: &mut Tcb) {
         conn.timers.persist = None;
         conn.snd.probes += 1;
         conn.unanswered += 1;
-        // A peer that answers its probes may keep its window closed for as long as it likes;
-        // one that has stopped answering is given up like one that acknowledges nothing.
-        let silent = now.since(conn.last_received);
-        if conn.unanswered > MAX_RETRIES || conn.options.user_timeout.is_some_and(|limit| silent >= limit) {
+        // A peer that answers its probes may keep its window closed for as long as it likes,
+        // unless the application has said how long data may wait (RFC 5482), as Linux has
+        // it; one that has stopped answering is given up like one that acknowledges nothing.
+        let stalled = conn.snd.stalled_since.map_or(Duration::ZERO, |since| now.since(since));
+        if conn.unanswered > MAX_RETRIES || conn.options.user_timeout.is_some_and(|limit| stalled >= limit) {
             conn.fail(context, Error::TimedOut);
         } else {
             conn.probe = Some(Probe::Window);

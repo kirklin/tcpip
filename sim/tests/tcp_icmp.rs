@@ -8,7 +8,7 @@ use std::time::Duration;
 use tcpip::tcp::State;
 use tcpip::wire::tcp::Flags;
 use tcpip::wire::{icmpv4, icmpv6, protocol};
-use tcpip::{DropReason, Error, ListenOptions, Local, TcpOptions, TcpStream};
+use tcpip::{DropReason, Error, Interface, ListenOptions, Local, Offload, TcpOptions, TcpStream};
 use tcpip_sim::packet::{self, Ip, Segment, Sent, Transport};
 use tcpip_sim::{Peer, Script, now, poll_once};
 
@@ -225,6 +225,27 @@ fn a_packet_too_big_after_duplicate_acknowledgments_sends_everything_again() {
     assert_eq!((info.mss, info.in_flight, info.timeouts, info.recoveries), (1160, 4380, 0, 0));
     peer.send(&mut script, ACK, b"");
     assert_eq!((stream.info().in_flight, stream.info().send_queued), (0, 0));
+}
+
+#[test]
+fn what_goes_again_in_smaller_packets_into_a_closed_window_is_one_packet() {
+    // A device that takes segments of 64 KiB.
+    let offload = Offload { tcp_segments: true, udp_segments: false, checksum: true };
+    let mut script = Script::with(Interface::ip().offload(offload));
+    let listener = script.stack.tcp_listen(Local::Port(80), ListenOptions::default()).unwrap();
+    let mut peer = Peer::v4(80);
+    peer.open(&mut script);
+    let stream = now(now(listener.accept()).unwrap().accept()).unwrap();
+    let base = peer.ack;
+    script.write(&stream, &[5u8; 14_600]);
+    let (_, first) = script.next_sent().unwrap();
+    while script.next_sent().is_some() {}
+    // The peer takes nothing and closes its window; a router says the packets are too big.
+    peer.window = 0;
+    peer.send(&mut script, ACK, b"");
+    script.inject(&about(&first, too_big(1400)));
+    let again = data(&mut script, &mut peer);
+    assert_eq!(again.iter().map(|segment| (segment.seq, segment.data.len())).collect::<Vec<_>>(), [(base, 1360)]);
 }
 
 #[test]
