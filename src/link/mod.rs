@@ -60,6 +60,21 @@ pub(crate) enum Event {
     Learned { iface: u32 },
 }
 
+impl Event {
+    /// The interface the event is for.
+    fn iface(&self) -> u32 {
+        match *self {
+            Event::Neighbor { iface, .. }
+            | Event::Address { iface, .. }
+            | Event::Group { iface, .. }
+            | Event::Groups { iface, .. }
+            | Event::Advertise { iface }
+            | Event::Solicit { iface }
+            | Event::Learned { iface } => iface,
+        }
+    }
+}
+
 /// The events that wait: by when they are due, and each with its moment.
 #[derive(Default)]
 struct Queue {
@@ -113,6 +128,19 @@ pub(crate) fn schedule(inner: &Inner, at: Instant, event: Event) {
     drop(queue);
     if first < before {
         inner.ring_alarm();
+    }
+}
+
+/// Forgets what the link layer of an interface that is removed had to do later.
+pub(crate) fn remove(context: &mut Context<'_>, iface: &Iface) {
+    let timers = &context.inner.link_timers;
+    let mut queue = timers.queue.lock().unwrap_or_else(PoisonError::into_inner);
+    queue.by_time.retain(|_, event| event.iface() != iface.id);
+    queue.by_event.retain(|event, _| event.iface() != iface.id);
+    timers.next.store(queue.first(), Ordering::Release);
+    drop(queue);
+    if let Some(link) = iface.state.link.as_ref() {
+        neighbor::remove(context, link);
     }
 }
 

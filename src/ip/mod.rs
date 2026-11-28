@@ -924,8 +924,17 @@ pub(crate) fn push(context: &mut Context<'_>, iface: &Iface, port: usize, counte
     if let Some(owner) = &packet.owner {
         owner.queued(len as u64);
     }
-    if let Some(waker) = port.push(lane, packet) {
-        context.wakers.push(waker);
+    match port.push(lane, packet) {
+        Ok(Some(waker)) => context.wakers.push(waker),
+        Ok(None) => {}
+        // The interface was removed after the path through it was found.
+        Err(packet) => {
+            context.inner.memory.release(u64::from(packet.charge));
+            if let Some(owner) = &packet.owner {
+                owner.unqueued(len as u64);
+            }
+            context.dropped(DropReason::InterfaceRemoved);
+        }
     }
 }
 

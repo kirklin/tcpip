@@ -27,6 +27,41 @@ fn connected() -> (Script, Peer, TcpStream) {
 }
 
 #[test]
+fn a_connection_that_waited_for_a_removed_interface_goes_on_through_another() {
+    let mut script = Script::new();
+    let listener = script.stack.tcp_listen(Local::Port(80), ListenOptions::default()).unwrap();
+    let mut peer = Peer::v4(80);
+    // A handshake of a tenth of a second: the connection has no more than two segments
+    // waiting in the queues at that rate.
+    peer.send(&mut script, SYN, b"");
+    peer.expect(&mut script);
+    script.sleep(Duration::from_millis(100));
+    peer.send(&mut script, ACK, b"");
+    let stream = now(now(listener.accept()).unwrap().accept()).unwrap();
+    // The peer is reached through another interface for a while, whose device takes
+    // nothing: the connection stops once two segments wait there.
+    let other = script.stack.add_interface(tcpip::Interface::ip()).unwrap();
+    other.add_address("192.168.7.1/24".parse().unwrap()).unwrap();
+    script.stack.add_route(format!("{}/32", Script::PEER_V4).parse().unwrap(), tcpip::Route::through(&other)).unwrap();
+    let start = peer.ack;
+    script.write(&stream, &[7; 20_000]);
+    script.expect_nothing();
+    assert_eq!(other.port(0).waiting(), 2);
+    // Once it is removed, what waited there is dropped, and the connection goes on through
+    // the interface that is left, with what its window has room for.
+    other.remove().unwrap();
+    assert_eq!(script.stack.stats().dropped(DropReason::InterfaceRemoved), 2);
+    script.collect();
+    let mut sent = Vec::new();
+    while script.next_sent_pending() {
+        let segment = peer.expect(&mut script);
+        sent.push((segment.seq.wrapping_sub(start), segment.data.len() as u32));
+    }
+    let mss = sent[0].1;
+    assert_eq!(sent, (2..10).map(|at| (at * mss, mss)).collect::<Vec<_>>());
+}
+
+#[test]
 fn a_peer_opens_a_connection() {
     let mut script = Script::new();
     let listener = script.stack.tcp_listen(Local::Port(80), ListenOptions::default()).unwrap();

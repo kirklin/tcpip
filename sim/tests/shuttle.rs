@@ -23,7 +23,7 @@ use shuttle::scheduler::{PctScheduler, RandomScheduler};
 use shuttle::thread;
 use tcpip::capture::Direction;
 use tcpip::ip::hook::Packet;
-use tcpip::{Datagram, Error, Hook, Instant, Interface, ListenOptions, Local, Port, Received, Route, Stack, TcpOptions, TcpStream, UdpOptions, Verdict};
+use tcpip::{Datagram, DropReason, Error, Hook, Instant, Interface, ListenOptions, Local, Port, Received, Route, Stack, TcpOptions, TcpStream, UdpOptions, Verdict};
 use tcpip_sim::now;
 use tcpip_sim::packet::Sent;
 
@@ -344,6 +344,113 @@ fn a_connection_is_aborted_while_everything_else_goes_on() {
             pair.settle();
         },
     );
+}
+
+#[test]
+fn an_interface_is_removed_while_a_connection_sends_through_it() {
+    check(
+        || {
+            const TOTAL: usize = 24_000;
+            let pair = Pair::new();
+            // The client reaches the server through a second interface of its own, whose
+            // device carries what it gets to the server, until it is removed at a moment of
+            // the schedule's choosing. From then on the first interface carries everything.
+            let other = pair.stacks[0].add_interface(Interface::ip()).unwrap();
+            pair.stacks[0].add_route("10.0.0.2/32".parse().unwrap(), Route::through(&other)).unwrap();
+            let listener = pair.stacks[1].tcp_listen(Local::Port(80), ListenOptions::default()).unwrap();
+            let mut threads = pair.run();
+            // Once the removal is done, nothing comes to the port: what was sent through the
+            // interface from a configuration that still had it is dropped.
+            let removed = Arc::new(AtomicBool::new(false));
+            threads.push({
+                let (from, to, time, done, removed) = (other.port(0), pair.ports[1].clone(), pair.time.clone(), pair.done.clone(), removed.clone());
+                thread::spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        let after = removed.load(Ordering::SeqCst);
+                        let carried = ferry(&from, &to, time.now());
+                        assert!(!after || carried == 0, "{carried} packets came to a removed port");
+                        thread::yield_now();
+                    }
+                })
+            });
+            let client = pair.stacks[0].tcp_connect(None, "10.0.0.2:80".parse().unwrap(), TcpOptions::default()).into_stream().unwrap();
+            let writer = thread::spawn(move || {
+                write(&client, TOTAL).unwrap();
+                client
+            });
+            let reader = thread::spawn(move || {
+                let server = accept(&listener);
+                let outcome = read(&server);
+                while server.try_shutdown() == Err(Error::WouldBlock) {
+                    thread::yield_now();
+                }
+                (server, outcome)
+            });
+            let remover = {
+                let wait = thread_rng().gen_range(0..400);
+                thread::spawn(move || {
+                    for _ in 0..wait {
+                        thread::yield_now();
+                    }
+                    other.remove().unwrap();
+                    removed.store(true, Ordering::SeqCst);
+                })
+            };
+            remover.join().unwrap();
+            let client = writer.join().unwrap();
+            let (server, outcome) = reader.join().unwrap();
+            assert_eq!(outcome, (TOTAL, None));
+            assert_eq!(read(&client), (0, None));
+            pair.finish(threads);
+            drop((client, server));
+            pair.settle();
+        },
+    );
+}
+
+/// Datagrams are sent through a second interface, which `builder` describes, while it is
+/// removed. Each of them left before the removal, went through the first interface after it,
+/// or was dropped with the second one: none waits at the port of the second interface or for
+/// a neighbor of it, and nothing stays counted. Returns how many datagrams the first
+/// interface carried and how many packets were dropped with the second.
+fn send_while_removed(builder: tcpip::InterfaceBuilder) -> (u64, u64) {
+    let (stack, _interface, port) = stack(1, "10.0.0.1");
+    let other = stack.add_interface(builder).unwrap();
+    stack.add_route("10.0.0.2/32".parse().unwrap(), Route::through(&other)).unwrap();
+    let removed_port = other.port(0);
+    let socket = stack.udp_bind(Local::Port(53), UdpOptions::default()).unwrap();
+    let sender = thread::spawn(move || {
+        for index in 0..6u8 {
+            socket.try_send(&[Datagram::to("10.0.0.2:4000".parse().unwrap(), Bytes::from(vec![index]))]).unwrap();
+            thread::yield_now();
+        }
+    });
+    let remover = thread::spawn(move || other.remove().unwrap());
+    sender.join().unwrap();
+    remover.join().unwrap();
+    assert_eq!(removed_port.waiting(), 0);
+    let mut carried = 0;
+    port.output(Instant::ZERO, &mut |packets| carried += packets.len() as u64);
+    assert_eq!(stack.memory_used(), 0);
+    (carried, stack.stats().dropped(DropReason::InterfaceRemoved))
+}
+
+#[test]
+fn what_is_sent_through_an_interface_as_it_is_removed_is_carried_or_dropped() {
+    check(|| {
+        let (carried, dropped) = send_while_removed(Interface::ip());
+        assert_eq!(carried + dropped, 6);
+    });
+}
+
+#[test]
+fn what_waits_for_a_neighbor_of_an_interface_as_it_is_removed_is_dropped() {
+    check(|| {
+        // The neighbor never answers: what goes that way waits for it, behind a question
+        // in the port, until the interface is removed.
+        let (carried, dropped) = send_while_removed(Interface::ethernet(tcpip::wire::ethernet::Address([2, 0, 0, 0, 0, 1])).conflict_detection(false));
+        assert!(carried + dropped >= 6, "{carried} carried, {dropped} dropped");
+    });
 }
 
 #[test]

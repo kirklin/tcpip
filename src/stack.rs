@@ -1022,6 +1022,36 @@ impl Interface {
         self.id
     }
 
+    /// Takes the interface out of its stack. Its addresses go with it, and so do the routes
+    /// that were added through it and what it learned from the routers on its link. The
+    /// packets that wait in its ports, or for its neighbors to answer, are dropped. From then
+    /// on its ports take no frames and have no packets for the device, and the loops `drive`
+    /// and `output` return for them; the methods of the interface find nothing, or fail with
+    /// [`Error::Closed`]. No other interface gets its number. Connections and sockets of its
+    /// addresses stay as they are when an address is taken away.
+    ///
+    /// An interface that advertises itself as a router is to tell the hosts on its link that
+    /// it no longer does, with [`Interface::advertise`], and to have its ports written to the
+    /// device before it is removed. The loopback interface cannot be removed.
+    pub fn remove(&self) -> Result<()> {
+        if self.id == LOOPBACK {
+            return Err(Error::InvalidInput);
+        }
+        let inner = &self.stack.inner;
+        let removed = inner.update(|config| {
+            let iface = config.interfaces.get_mut(self.id as usize).and_then(Option::take).ok_or(Error::Closed)?;
+            config.explicit.retain(|(_, hop)| hop.interface != self.id);
+            config.learned.retain(|(owner, ..)| *owner != self.id);
+            Ok(iface)
+        })?;
+        let now = inner.time();
+        let mut context = Context::new(inner, now);
+        link::remove(&mut context, &removed);
+        context.finish();
+        crate::port::remove(inner, &removed.state, now);
+        Ok(())
+    }
+
     fn iface(&self) -> Result<Arc<Iface>> {
         self.stack.inner.config().interface(self.id).cloned().ok_or(Error::Closed)
     }
@@ -1165,7 +1195,7 @@ impl Interface {
     ///
     /// # Panics
     ///
-    /// When the interface has no port of this index.
+    /// When the interface was removed, or has no port of this index.
     pub fn port(&self, index: usize) -> Port {
         let iface = self.iface().expect("the interface is part of its stack");
         assert!(index < iface.state.ports.len(), "an interface of {} ports has no port {index}", iface.state.ports.len());

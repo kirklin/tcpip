@@ -160,10 +160,12 @@ impl Neighbor {
 
 }
 
-/// The neighbors of an interface, and until when there is no room for more of them.
+/// The neighbors of an interface, until when there is no room for more of them, and whether
+/// the interface was removed.
 struct Entries {
     neighbors: HashMap<IpAddr, Arc<Neighbor>, Key>,
     full_until: Instant,
+    removed: bool,
 }
 
 /// The neighbors of an interface.
@@ -173,7 +175,7 @@ pub(crate) struct Cache {
 
 impl Cache {
     pub fn new(key: Key) -> Cache {
-        Cache { entries: RwLock::new(Entries { neighbors: HashMap::with_hasher(key), full_until: Instant::ZERO }) }
+        Cache { entries: RwLock::new(Entries { neighbors: HashMap::with_hasher(key), full_until: Instant::ZERO, removed: false }) }
     }
 
     /// The entry of a neighbor, if there is one.
@@ -185,7 +187,8 @@ impl Cache {
     /// entries that have nothing waiting make room, those used least lately: what it takes
     /// to find them is spread over the entries that come after. Where every entry has packets
     /// waiting for its neighbor to answer, as when the hosts of a large prefix are tried one
-    /// after another, no entry is made for a while (RFC 6583, section 7.1).
+    /// after another, no entry is made for a while (RFC 6583, section 7.1). The cache of a
+    /// removed interface makes none.
     pub fn entry(&self, addr: IpAddr, now: Instant) -> Option<Arc<Neighbor>> {
         if let Some(neighbor) = self.get(addr) {
             return Some(neighbor);
@@ -193,6 +196,9 @@ impl Cache {
         let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(neighbor) = entries.neighbors.get(&addr) {
             return Some(neighbor.clone());
+        }
+        if entries.removed {
+            return None;
         }
         if entries.neighbors.len() >= LIMIT {
             if entries.full_until > now {
@@ -233,6 +239,34 @@ impl Cache {
     pub fn len(&self) -> usize {
         self.entries.read().unwrap_or_else(PoisonError::into_inner).neighbors.len()
     }
+
+    /// Whether the interface was removed.
+    fn is_removed(&self) -> bool {
+        self.entries.read().unwrap_or_else(PoisonError::into_inner).removed
+    }
+
+    /// Takes every entry out, for an interface that is removed, and makes no more of them.
+    fn clear(&self) -> Vec<Arc<Neighbor>> {
+        let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
+        entries.removed = true;
+        entries.neighbors.drain().map(|(_, neighbor)| neighbor).collect()
+    }
+}
+
+/// Forgets the neighbors of an interface that is removed: what waits for them is dropped.
+pub(crate) fn remove(context: &mut Context<'_>, link: &super::Link) {
+    for neighbor in link.neighbors.clear() {
+        let mut state = neighbor.state();
+        // Under the lock that a packet parks under: whoever still holds the entry finds it
+        // gone, and parks nothing more.
+        neighbor.gone.store(true, Ordering::Release);
+        let parked = std::mem::take(&mut state.parked);
+        drop(state);
+        for waiting in parked {
+            context.inner.memory.release(waiting.charge as u64);
+            context.dropped(DropReason::InterfaceRemoved);
+        }
+    }
 }
 
 /// Where a frame for the IP address `next_hop` goes without asking anyone: everyone, or the
@@ -271,8 +305,9 @@ pub(crate) fn transmit(context: &mut Context<'_>, path: &ip::Path, port: usize, 
         Some(neighbor) if !neighbor.is_gone() => neighbor,
         kept => {
             let Some(found) = link.neighbors.entry(path.next_hop, now) else {
-                // No room to remember another neighbor.
-                return context.dropped(DropReason::Neighbor);
+                // No room to remember another neighbor, or the interface was removed after
+                // the path through it was found.
+                return context.dropped(if link.neighbors.is_removed() { DropReason::InterfaceRemoved } else { DropReason::Neighbor });
             };
             if kept.is_none() {
                 let _ = path.neighbor.set(found.clone());
@@ -298,6 +333,12 @@ pub(crate) fn transmit(context: &mut Context<'_>, path: &ip::Path, port: usize, 
     // The packet waits; the first one that does makes the interface ask.
     let charge = packet.len();
     let mut state = neighbor.state();
+    // An entry that was taken out after it was found here has nobody to send what waits
+    // for it.
+    if neighbor.is_gone() {
+        drop(state);
+        return context.dropped(if link.neighbors.is_removed() { DropReason::InterfaceRemoved } else { DropReason::Neighbor });
+    }
     if state.parked.len() >= PARKED
         && let Some(oldest) = state.parked.pop_front()
     {

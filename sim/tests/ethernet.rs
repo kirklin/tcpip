@@ -197,6 +197,26 @@ fn a_neighbor_that_does_not_answer_is_asked_three_times_and_given_up() {
 }
 
 #[test]
+fn an_interface_that_is_removed_drops_what_waits_for_its_neighbors_and_forgets_its_timers() {
+    let mut script = script();
+    let socket = script.stack.udp_bind(Local::Port(53), UdpOptions::default()).unwrap();
+    for data in [&b"first"[..], b"second"] {
+        socket.try_send(&[Datagram::to(addr("10.0.0.2:4000"), Bytes::copy_from_slice(data))]).unwrap();
+    }
+    // The question for the neighbor waits in the port, the two datagrams for its answer.
+    assert_eq!((script.port.waiting(), script.stack.memory_used()), (1, 42 + 2 * 42 + 5 + 6));
+    assert!(script.stack.next_timer().is_some());
+    script.interface.remove().unwrap();
+    assert_eq!((drops(&script, DropReason::InterfaceRemoved), script.port.waiting(), script.stack.memory_used()), (3, 0, 0));
+    // Nothing is left to do later for the interface, and nothing goes that way again.
+    assert_eq!(script.stack.next_timer(), None);
+    answer_arp(&mut script, "10.0.0.2");
+    assert!(frames(&mut script).is_empty());
+    assert_eq!(drops(&script, DropReason::InterfaceRemoved), 4);
+    assert_eq!(script.stack.route("10.0.0.2".parse().unwrap()).err(), Some(Error::NetworkUnreachable));
+}
+
+#[test]
 fn hosts_tried_one_after_another_take_no_more_room_than_the_neighbors_have() {
     let mut script = script();
     let socket = script.stack.udp_bind(Local::Port(53), UdpOptions::default()).unwrap();

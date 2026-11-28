@@ -316,3 +316,19 @@ async fn a_timer_set_by_a_socket_call_wakes_the_driving_task() {
     connecting.abort();
     let _ = Instant::ZERO;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tasks_of_a_port_end_once_its_interface_is_removed() {
+    let (_stack, interface) = host(1);
+    let (to, _swallowed) = unbounded_channel();
+    let (_never, nothing) = unbounded_channel();
+    let end = || ToChannel { channel: to.clone(), lose: None, sent: 0, order: None };
+    let driving = tokio::spawn(tcpip::drive(interface.port(0), FromChannel(nothing), end()));
+    let writing = tokio::spawn(tcpip::output(interface.port(0), end()));
+    // Both wait for something to do, with nothing to wake them but the removal.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!driving.is_finished() && !writing.is_finished());
+    interface.remove().unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), async { (driving.await, writing.await) }).await.expect("both end in time");
+    assert!(matches!(ended, (Ok(Ok(())), Ok(Ok(())))), "{ended:?}");
+}

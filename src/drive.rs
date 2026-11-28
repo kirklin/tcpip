@@ -135,9 +135,9 @@ fn clock_of(port: &Port) -> io::Result<Clock> {
     port.stack().clock().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a stack that is driven needs a clock: see Builder::clock"))
 }
 
-/// Drives `port` with the two ends of a device until the device fails: frames the device
-/// has read go into the stack, packets the stack has for the port go to the device, and the
-/// stack is advanced whenever one of its timers runs out.
+/// Drives `port` with the two ends of a device until the device fails or the interface is
+/// removed: frames the device has read go into the stack, packets the stack has for the port
+/// go to the device, and the stack is advanced whenever one of its timers runs out.
 ///
 /// The stack has to have been built with a [`Clock`]; the calls of this loop and those of
 /// the application's sockets read the time from it. One task drives one port. With several
@@ -155,6 +155,9 @@ pub async fn drive<R: Read, W: Write>(port: Port, mut reader: R, writer: W) -> i
         // for them until it rests.
         output.outlet.look();
         let polled = loop {
+            if port.is_removed() {
+                break Poll::Ready(Ok(()));
+            }
             // Frames from the device.
             let (mut read, mut frames) = (0, 0);
             let mut failed = None;
@@ -234,10 +237,11 @@ pub async fn drive<R: Read, W: Write>(port: Port, mut reader: R, writer: W) -> i
 }
 
 /// Writes the packets of `port` to its device through a writing end of its own, next to the
-/// task that drives the port with [`drive`], until the device fails. Any number of these
-/// tasks may run, each with its writing end: on a runtime with several threads the device
-/// is then written to from several threads at once, and the packets of each connection
-/// still reach it in the order in which the connection sent them.
+/// task that drives the port with [`drive`], until the device fails or the interface is
+/// removed. Any number of these tasks may run, each with its writing end: on a runtime with
+/// several threads the device is then written to from several threads at once, and the
+/// packets of each connection still reach it in the order in which the connection sent
+/// them.
 pub async fn output<W: Write>(port: Port, writer: W) -> io::Result<()> {
     let clock = clock_of(&port)?;
     let mut output = Output::new(&port, writer);
@@ -245,6 +249,9 @@ pub async fn output<W: Write>(port: Port, writer: W) -> io::Result<()> {
     poll_fn(|cx| {
         output.outlet.look();
         let polled = loop {
+            if port.is_removed() {
+                break Poll::Ready(Ok(()));
+            }
             match output.write(cx, &clock) {
                 Ok(Wrote::More) => {
                     if slice.is_over(cx) {

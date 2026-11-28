@@ -10,7 +10,8 @@ use smallvec::SmallVec;
 use xtun_wire::{Checksum, Gso};
 
 use crate::ip::{self, Context};
-use crate::stack::{IfaceState, Stack};
+use crate::stack::{IfaceState, Inner, Stack};
+use crate::stats::DropReason;
 use crate::sync::Mutex;
 use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::tcp::conn::Flow;
@@ -104,6 +105,15 @@ impl Owner {
         match self {
             Owner::Connection { flow, .. } => flow.queued.fetch_add(bytes, Ordering::AcqRel),
             Owner::Socket(budget) => budget.queued.fetch_add(bytes, Ordering::AcqRel),
+        };
+    }
+
+    /// Counts `bytes` less as waiting, for a packet that was counted and never got into the
+    /// queue. Its sender is at work, and has not stopped for room.
+    pub fn unqueued(&self, bytes: u64) {
+        match self {
+            Owner::Connection { flow, .. } => flow.queued.fetch_sub(bytes, Ordering::SeqCst),
+            Owner::Socket(budget) => budget.queued.fetch_sub(bytes, Ordering::SeqCst),
         };
     }
 }
@@ -259,6 +269,8 @@ pub(crate) struct PortState {
     looking: AtomicUsize,
     /// Emptied batches, for the next ones to be filled into.
     spares: Mutex<Vec<Vec<(u64, Queued)>>>,
+    /// Set once the interface is removed: the queue takes nothing from then on.
+    removed: AtomicBool,
 }
 
 impl Default for PortState {
@@ -273,6 +285,7 @@ impl Default for PortState {
             sleepers: Mutex::default(),
             looking: AtomicUsize::new(0),
             spares: Mutex::default(),
+            removed: AtomicBool::new(false),
         }
     }
 }
@@ -280,10 +293,15 @@ impl Default for PortState {
 impl PortState {
     /// Adds a packet to a lane of the queue and returns who is to be woken for it: one of the
     /// tasks that wait, if the lane had nothing for them before and no task is looking at the
-    /// port already.
-    pub fn push(&self, lane: usize, packet: Queued) -> Option<Waker> {
+    /// port already. The packet comes back if the interface was removed.
+    pub fn push(&self, lane: usize, packet: Queued) -> Result<Option<Waker>, Box<Queued>> {
         let bit = 1u64 << lane;
         let mut state = self.lanes[lane].lock().unwrap_or_else(PoisonError::into_inner);
+        // The flag is set before the lanes are emptied, each under its lock: a packet that
+        // comes after a lane was emptied finds it set.
+        if self.removed.load(Ordering::SeqCst) {
+            return Err(Box::new(packet));
+        }
         state.queue.push_back((self.given.fetch_add(1, Ordering::Relaxed), packet));
         self.waiting.fetch_add(1, Ordering::AcqRel);
         // Whoever holds the lane looks at it again when it lets go.
@@ -291,7 +309,38 @@ impl PortState {
         drop(state);
         // A task that looks at the port finds the packet, or wakes another when it stops
         // looking.
-        if news && self.looking.load(Ordering::SeqCst) == 0 { self.sleeper() } else { None }
+        Ok(if news && self.looking.load(Ordering::SeqCst) == 0 { self.sleeper() } else { None })
+    }
+
+    /// Whether the interface was removed.
+    fn is_removed(&self) -> bool {
+        self.removed.load(Ordering::SeqCst)
+    }
+
+    /// Empties the queue of an interface that is removed, and has it take nothing from now
+    /// on. Every task that waits for packets is woken, to find the port removed. Returns the
+    /// packets that waited.
+    fn remove(&self) -> Vec<Queued> {
+        self.removed.store(true, Ordering::SeqCst);
+        let mut packets = Vec::new();
+        for lane in &self.lanes {
+            let mut state = lane.lock().unwrap_or_else(PoisonError::into_inner);
+            let count = state.queue.len();
+            packets.extend(state.queue.drain(..).map(|(_, packet)| packet));
+            self.waiting.fetch_sub(count, Ordering::AcqRel);
+        }
+        self.ready.store(0, Ordering::SeqCst);
+        let mut sleepers = self.sleepers.lock().unwrap_or_else(PoisonError::into_inner);
+        let woken = std::mem::take(&mut sleepers.waiting);
+        self.asleep.store(0, Ordering::SeqCst);
+        // As with any task that is woken: one that waits with an outlet counts as looking.
+        let outlets = woken.iter().filter(|(number, _)| *number != 0).count();
+        self.looking.fetch_add(outlets, Ordering::SeqCst);
+        drop(sleepers);
+        for (_, waker) in woken {
+            waker.wake();
+        }
+        packets
     }
 
     /// How many packets wait.
@@ -381,10 +430,10 @@ impl PortState {
         }
     }
 
-    /// Ready once packets wait that nobody holds; until then the task known by `number` is
-    /// woken when there are some.
+    /// Ready once packets wait that nobody holds, or once the interface is removed; until
+    /// then the task known by `number` is woken when there are some.
     fn poll_ready(&self, number: usize, cx: &mut std::task::Context<'_>) -> Poll<()> {
-        if self.is_ready() {
+        if self.is_ready() || self.is_removed() {
             // A task that waited and was woken by something else waits no longer.
             if self.asleep.load(Ordering::SeqCst) != 0 {
                 self.awake(number);
@@ -398,8 +447,9 @@ impl PortState {
             None => sleepers.waiting.push((number, cx.waker().clone())),
         }
         self.asleep.store(sleepers.waiting.len(), Ordering::SeqCst);
-        // A packet may have come in between: whoever queued it saw nobody waiting.
-        if self.is_ready() {
+        // A packet may have come in between: whoever queued it saw nobody waiting. The
+        // interface may have been removed in between too, and everyone woken before.
+        if self.is_ready() || self.is_removed() {
             sleepers.waiting.retain(|(waiting, _)| *waiting != number);
             self.asleep.store(sleepers.waiting.len(), Ordering::SeqCst);
             return Poll::Ready(());
@@ -484,38 +534,66 @@ impl Drop for Outgoing {
             let len = packet.len();
             state.counters.sent(len);
             inner.stats.total.sent(len);
-            inner.memory.release(u64::from(packet.charge));
-            match packet.owner {
-                Some(Owner::Connection { flow, shard, id }) => {
-                    // A connection that stopped because too much of its data waited here
-                    // goes on once enough of it is gone. The count changes before the flag
-                    // is looked at, in one order with the connection, which sets the flag
-                    // before it looks at the count.
-                    let left = flow.queued.fetch_sub(len as u64, Ordering::SeqCst) - len as u64;
-                    if flow.waiting.load(Ordering::SeqCst) && left <= flow.resume_at.load(Ordering::Acquire) && flow.waiting.swap(false, Ordering::AcqRel) {
-                        resumed.push((shard, id));
-                    }
-                }
-                // Whoever waits to send on the socket goes on.
-                Some(Owner::Socket(budget)) => budget.sent(len as u64),
-                None => {}
-            }
+            resumed.extend(let_go(inner, packet));
         }
-        if !resumed.is_empty() {
-            // What the connections send now waits in lanes that are still held, behind what
-            // the device was just given.
-            let mut context = Context::new(inner, self.now);
-            for (shard, id) in resumed {
-                let mut shard = context.shard(shard as usize);
-                if let Some(conn) = shard.take(id) {
-                    shard.settle(&mut context, conn);
-                }
-            }
-            context.finish();
-        }
+        // What the connections send now waits in lanes that are still held, behind what the
+        // device was just given.
+        resume(inner, self.now, &resumed);
         port.release(self.held);
         port.keep(std::mem::take(&mut self.batch));
     }
+}
+
+/// Lets go of what a packet that leaves its queue kept counted while it waited: its memory,
+/// and what its connection or socket had waiting. Returns the connection that goes on now, if
+/// it had stopped because too much of its data waited and enough of it is gone.
+fn let_go(inner: &Inner, packet: Queued) -> Option<(u32, ConnId)> {
+    inner.memory.release(u64::from(packet.charge));
+    let len = packet.len() as u64;
+    match packet.owner {
+        Some(Owner::Connection { flow, shard, id }) => {
+            // The count changes before the flag is looked at, in one order with the
+            // connection, which sets the flag before it looks at the count.
+            let left = flow.queued.fetch_sub(len, Ordering::SeqCst) - len;
+            let resumes = flow.waiting.load(Ordering::SeqCst) && left <= flow.resume_at.load(Ordering::Acquire) && flow.waiting.swap(false, Ordering::AcqRel);
+            resumes.then_some((shard, id))
+        }
+        // Whoever waits to send on the socket goes on.
+        Some(Owner::Socket(budget)) => {
+            budget.sent(len);
+            None
+        }
+        None => None,
+    }
+}
+
+/// Has the connections that had stopped because too much of their data waited go on.
+fn resume(inner: &Inner, now: Instant, resumed: &[(u32, ConnId)]) {
+    if resumed.is_empty() {
+        return;
+    }
+    let mut context = Context::new(inner, now);
+    for &(shard, id) in resumed {
+        let mut shard = context.shard(shard as usize);
+        if let Some(conn) = shard.take(id) {
+            shard.settle(&mut context, conn);
+        }
+    }
+    context.finish();
+}
+
+/// Drops the packets that wait in the queues of the ports of an interface that is removed,
+/// and has the queues take nothing from now on. Whoever waits for packets of the ports is
+/// woken, and the connections that had stopped for what waited there go on.
+pub(crate) fn remove(inner: &Inner, state: &IfaceState, now: Instant) {
+    let mut resumed = Vec::new();
+    for port in &state.ports {
+        for packet in port.remove() {
+            inner.stats.drop(DropReason::InterfaceRemoved);
+            resumed.extend(let_go(inner, packet));
+        }
+    }
+    resume(inner, now, &resumed);
 }
 
 /// One of the tasks that write the packets of a [`Port`] to its device: its place among
@@ -570,9 +648,9 @@ impl Outlet {
         self.port.take(now)
     }
 
-    /// Ready once packets wait that nobody has taken or holds the lane of. Until then the
-    /// task waits: it looks at the port no longer, and is woken when there are packets for
-    /// it.
+    /// Ready once packets wait that nobody has taken or holds the lane of, or once the
+    /// interface is removed. Until then the task waits: it looks at the port no longer, and is
+    /// woken when there are packets for it.
     pub fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> Poll<()> {
         self.arrive();
         let ready = self.state().poll_ready(self.number, cx);
@@ -665,13 +743,25 @@ impl Port {
         self.index
     }
 
+    /// Whether the interface of the port was removed from its stack: the port takes no
+    /// frames and has no packets for the device from then on.
+    pub fn is_removed(&self) -> bool {
+        self.state.ports[self.index].is_removed()
+    }
+
     /// Hands the stack a batch of frames that the device has read, at the moment `now`.
     /// Everything they lead to happens before the call returns: connections take their
     /// segments and answer, sockets get their datagrams, and what is to be sent waits in the
     /// output queues of the ports it leaves through.
     pub fn input<'a>(&self, now: Instant, frames: impl IntoIterator<Item = Received<'a>>) {
         let mut context = Context::new(&self.stack.inner, now);
-        let Some(iface) = context.config.interface(self.interface).cloned() else { return };
+        let Some(iface) = context.config.interface(self.interface).cloned() else {
+            // What the device of a removed interface still reads goes nowhere.
+            for _ in frames {
+                context.dropped(DropReason::InterfaceRemoved);
+            }
+            return;
+        };
         // The frames stay where they are until the batch is done with them: what the batch
         // keeps of a frame that was lent is copied at the end, in one go.
         let frames: Vec<Received<'a>> = frames.into_iter().collect();
@@ -751,9 +841,10 @@ impl Port {
         self.state.ports[self.index].len()
     }
 
-    /// Ready once a packet waits for the device that nobody has taken or holds the lane of;
-    /// until then whoever polls is woken when there is one. For the one task that writes the
-    /// packets of the port; tasks that write them side by side each wait with an [`Outlet`].
+    /// Ready once a packet waits for the device that nobody has taken or holds the lane of, or
+    /// once the interface is removed; until then whoever polls is woken when there is one.
+    /// For the one task that writes the packets of the port; tasks that write them side by
+    /// side each wait with an [`Outlet`].
     pub fn poll_output(&self, cx: &mut std::task::Context<'_>) -> Poll<()> {
         self.state.ports[self.index].poll_ready(0, cx)
     }

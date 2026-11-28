@@ -359,6 +359,64 @@ fn addresses_come_and_go() {
 }
 
 #[test]
+fn an_interface_that_is_removed_takes_its_addresses_and_routes_with_it() {
+    let script = Script::new();
+    let other = script.stack.add_interface(Interface::ip()).unwrap();
+    other.add_address("192.168.7.1/24".parse().unwrap()).unwrap();
+    script.stack.add_route("172.16.0.0/12".parse().unwrap(), Route::through(&other).via("192.168.7.254".parse().unwrap())).unwrap();
+    let port = other.port(0);
+    other.remove().unwrap();
+    assert_eq!(other.remove(), Err(Error::Closed));
+    assert_eq!(script.stack.loopback().remove(), Err(Error::InvalidInput));
+    assert!(port.is_removed() && !script.port.is_removed());
+    // What went through it takes the routes that are left.
+    assert_eq!(script.stack.route("172.16.5.5".parse().unwrap()).unwrap().0.id(), script.interface.id());
+    assert_eq!(script.stack.route("192.168.7.9".parse().unwrap()).unwrap().0.id(), script.interface.id());
+    assert_eq!(script.stack.remove_route("172.16.0.0/12".parse().unwrap()), Err(Error::InvalidInput));
+    assert_eq!(script.stack.add_route("172.16.0.0/12".parse().unwrap(), Route::through(&other)), Err(Error::InvalidInput));
+    // It has nothing, takes nothing, and its address is free for another interface.
+    assert_eq!((other.addresses(), other.mtu(), other.ports()), (Vec::new(), 0, 0));
+    assert_eq!(other.add_address("192.168.8.1/24".parse().unwrap()), Err(Error::Closed));
+    assert_eq!(script.stack.capture(&other).err(), Some(Error::Closed));
+    script.interface.add_address("192.168.7.1/24".parse().unwrap()).unwrap();
+    // What its device still reads goes nowhere.
+    port.input(script.now(), [Received::borrowed(&echo_request("192.168.7.9".parse().unwrap(), "192.168.7.1".parse().unwrap(), 1, 1, b""))]);
+    assert_eq!((drops(&script, DropReason::InterfaceRemoved), port.waiting(), script.port.waiting()), (1, 0, 0));
+    // No other interface gets its number.
+    assert_eq!(script.stack.add_interface(Interface::ip()).unwrap().id(), other.id() + 1);
+}
+
+#[test]
+fn an_interface_that_is_removed_drops_what_waits_in_its_ports_and_wakes_whoever_waits() {
+    let script = Script::new();
+    let now = script.now();
+    // One answer is on its way to the device, two wait behind it in its lane.
+    let requests: Vec<Vec<u8>> = (0..3).map(|seq| ask(2, seq)).collect();
+    script.port.input(now, [Received::borrowed(&requests[0])]);
+    let batch = script.port.take(now).expect("the first answer");
+    let one = script.stack.memory_used();
+    script.port.input(now, requests[1..].iter().map(|request| Received::borrowed(request)));
+    let ((outlet_woken, outlet_waker), (port_woken, port_waker)) = (Woken::new(), Woken::new());
+    let (mut outlet_cx, mut port_cx) = (std::task::Context::from_waker(&outlet_waker), std::task::Context::from_waker(&port_waker));
+    let mut outlet = script.port.outlet();
+    assert!(outlet.poll_ready(&mut outlet_cx).is_pending());
+    assert!(script.port.poll_output(&mut port_cx).is_pending());
+    script.interface.remove().unwrap();
+    // The two that waited are dropped; the one the device has stays counted until it is
+    // let go.
+    assert_eq!((drops(&script, DropReason::InterfaceRemoved), script.port.waiting(), script.stack.memory_used()), (2, 0, one));
+    // Whoever waited is woken, and finds the port removed.
+    assert_eq!((outlet_woken.times(), port_woken.times()), (1, 1));
+    assert!(script.port.is_removed());
+    assert!(outlet.poll_ready(&mut outlet_cx).is_ready());
+    assert!(script.port.poll_output(&mut port_cx).is_ready());
+    assert!(outlet.take(now).is_none());
+    drop(batch);
+    drop(outlet);
+    assert_eq!((script.stack.memory_used(), script.stack.stats().traffic().tx_packets), (0, 1));
+}
+
+#[test]
 fn the_source_of_a_packet_is_chosen_by_its_destination() {
     let script = Script::new();
     script.interface.add_address("fe80::1/64".parse().unwrap()).unwrap();

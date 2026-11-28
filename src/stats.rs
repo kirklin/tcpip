@@ -86,6 +86,8 @@ reasons! {
     ConnectionLimit,
     /// As many connections wait for their handshake or for the application as may wait.
     Backlog,
+    /// The interface the packet came in on, or was to leave through, was removed.
+    InterfaceRemoved,
 }
 
 /// The counters of the traffic of an interface or of the whole stack.
