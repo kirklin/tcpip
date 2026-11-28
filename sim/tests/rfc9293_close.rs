@@ -167,6 +167,27 @@ fn may_2_a_syn_reopens_a_connection_that_lingers() {
 }
 
 #[test]
+fn nothing_is_taken_beyond_a_fin_that_arrived_behind_a_gap() {
+    let (mut script, mut peer, stream) = Script::established();
+    let start = peer.seq;
+    // The end of the stream and the FIN, ahead of what lies before them.
+    let mut last = peer.segment(&script, ACK | FIN, b"end");
+    last.seq = start.wrapping_add(100);
+    script.inject(&last.build());
+    peer.expect(&mut script);
+    // A peer that goes on sending past its FIN: only what lies before the FIN is taken, and
+    // the FIN closes the peer's half.
+    let mut beyond = peer.segment(&script, ACK, &[7u8; 200]);
+    beyond.seq = start;
+    script.inject(&beyond.build());
+    peer.seq = start.wrapping_add(104);
+    assert_eq!(peer.expect(&mut script).ack, peer.seq);
+    let data = script.read(&stream);
+    assert_eq!((data.len(), &data[100..]), (103, &b"end"[..]));
+    assert_eq!((stream.info().state, stream.try_recv()), (State::CloseWait, Ok(None)));
+}
+
+#[test]
 fn a_syn_that_nothing_listens_for_leaves_the_lingering_as_it_is() {
     // The stack opened the connection, and closed it first.
     let mut script = Script::new();

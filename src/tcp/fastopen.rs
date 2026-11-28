@@ -16,14 +16,33 @@ use crate::wire::tcp::Cookie;
 const SET_ASIDE: Duration = Duration::from_secs(3600);
 /// How many servers a stack remembers.
 const REMEMBERED: usize = 1024;
+/// How long the key that cookies are made with is used. A cookie is taken while its key or
+/// the one after it is in use, for one to two of these: one that has been learned from the
+/// stack's answers stops being of use after that (RFC 7413, section 4.1.2).
+const KEY_LIFE: Duration = Duration::from_secs(24 * 3600);
 
-/// The cookie a server gives the client at `peer`.
-pub(crate) fn cookie(keys: &Keys, peer: IpAddr) -> Cookie {
+fn period(now: Instant) -> u64 {
+    now.since(Instant::ZERO).as_secs() / KEY_LIFE.as_secs()
+}
+
+fn made(keys: &Keys, peer: IpAddr, period: u64) -> Cookie {
+    let key = keys.fast_open.derive(period);
     let hash = match peer {
-        IpAddr::V4(ip) => keys.fast_open.hash(&ip.octets()),
-        IpAddr::V6(ip) => keys.fast_open.hash(&ip.octets()),
+        IpAddr::V4(ip) => key.hash(&ip.octets()),
+        IpAddr::V6(ip) => key.hash(&ip.octets()),
     };
     Cookie::new(&hash.to_be_bytes()).expect("eight bytes make a cookie")
+}
+
+/// The cookie a server gives the client at `peer` at `now`.
+pub(crate) fn cookie(keys: &Keys, peer: IpAddr, now: Instant) -> Cookie {
+    made(keys, peer, period(now))
+}
+
+/// Whether `brought` is a cookie the server gave the client at `peer` not too long ago.
+pub(crate) fn check(keys: &Keys, peer: IpAddr, brought: Cookie, now: Instant) -> bool {
+    let current = period(now);
+    [Some(current), current.checked_sub(1)].into_iter().flatten().any(|period| made(keys, peer, period) == brought)
 }
 
 /// What the SYN of a connection that is being opened does about Fast Open.
@@ -106,10 +125,25 @@ mod tests {
     #[test]
     fn a_cookie_is_for_one_address_and_from_one_stack() {
         let keys = Keys::new([1; 32]);
-        assert_eq!(cookie(&keys, ip(1)), cookie(&keys, ip(1)));
-        assert_ne!(cookie(&keys, ip(1)), cookie(&keys, ip(2)));
-        assert_ne!(cookie(&keys, ip(1)), cookie(&Keys::new([2; 32]), ip(1)));
-        assert_eq!(cookie(&keys, "fd00::1".parse().unwrap()).as_bytes().len(), 8);
+        let now = Instant::from_secs(1000);
+        assert_eq!(cookie(&keys, ip(1), now), cookie(&keys, ip(1), now));
+        assert_ne!(cookie(&keys, ip(1), now), cookie(&keys, ip(2), now));
+        assert_ne!(cookie(&keys, ip(1), now), cookie(&Keys::new([2; 32]), ip(1), now));
+        assert_eq!(cookie(&keys, "fd00::1".parse().unwrap(), now).as_bytes().len(), 8);
+        assert!(check(&keys, ip(1), cookie(&keys, ip(1), now), now));
+        assert!(!check(&keys, ip(2), cookie(&keys, ip(1), now), now));
+    }
+
+    #[test]
+    fn a_cookie_is_good_for_a_day_or_two() {
+        let keys = Keys::new([1; 32]);
+        let day = KEY_LIFE.as_secs();
+        let given = Instant::from_secs(day * 10 + 5);
+        let brought = cookie(&keys, ip(1), given);
+        assert!(check(&keys, ip(1), brought, Instant::from_secs(day * 11 + 1)), "the key after the one it was made with is in use");
+        assert!(!check(&keys, ip(1), brought, Instant::from_secs(day * 12)));
+        // The stack gives out another one by then.
+        assert_ne!(cookie(&keys, ip(1), Instant::from_secs(day * 12)), brought);
     }
 
     #[test]

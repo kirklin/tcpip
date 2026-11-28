@@ -141,3 +141,26 @@ impl AsyncWrite for WriteHalf {
         shutdown(&self.0)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use crate::tcp::{ListenOptions, Local, TcpOptions};
+    use crate::{Instant, Stack};
+
+    #[test]
+    fn a_send_buffer_that_another_writer_has_filled_takes_nothing() {
+        let stack = Stack::builder().seed([9; 32]).build(Instant::ZERO);
+        let options = ListenOptions { connection: TcpOptions { receive_buffer: (4096, 4096), ..TcpOptions::default() }, ..ListenOptions::default() };
+        let _listener = stack.tcp_listen(Local::Port(80), options).unwrap();
+        let client = stack.tcp_connect(None, "127.0.0.1:80".parse().unwrap(), TcpOptions { send_buffer: (2048, 2048), ..TcpOptions::default() }).into_stream().unwrap();
+        // The server reads nothing: its window closes, and the client's send buffer fills.
+        let mut data = Bytes::from(vec![1u8; 64 << 10]);
+        while client.try_send(&mut data).is_ok() {}
+        assert_eq!(client.send_room(None), Ok(0));
+        // What a writer copied while there was room finds none left.
+        let chunks = stack.pool().copy(&[2u8; 1000]);
+        assert_eq!(client.push(chunks), Ok(0));
+    }
+}

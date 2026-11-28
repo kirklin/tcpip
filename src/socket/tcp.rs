@@ -397,9 +397,10 @@ impl TcpStream {
             };
             let mut taken = 0;
             for chunk in chunks {
-                // A piece is counted for the memory it keeps, which may be more than it holds.
+                // A piece is counted for the memory it keeps, which may be more than it holds:
+                // the first one is taken while there is any room at all.
                 let charge = u64::from(chunk.charge);
-                if charge > room && taken > 0 {
+                if charge > room && (taken > 0 || room == 0) {
                     break;
                 }
                 room = room.saturating_sub(charge);

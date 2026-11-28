@@ -211,6 +211,21 @@ fn a_connection_that_ends_before_the_application_takes_it_leaves_its_room() {
 }
 
 #[test]
+fn a_handshake_that_ends_after_its_listener_is_gone_is_reset_and_nothing_more() {
+    let mut script = Script::new();
+    let listener = script.stack.tcp_listen(Local::Port(80), ListenOptions::default()).unwrap();
+    let mut peer = Peer::v4(80);
+    peer.send(&mut script, SYN, b"");
+    assert_eq!(peer.expect(&mut script).flags, SYN | ACK);
+    drop(listener);
+    // The peer finishes the handshake and closes its half in one segment.
+    peer.send(&mut script, ACK | Flags::FIN, b"");
+    assert!(peer.expect(&mut script).flags.contains(RST));
+    script.expect_nothing();
+    assert_eq!(script.stack.connection_count(), 0);
+}
+
+#[test]
 fn a_listener_takes_no_backlog_of_nothing() {
     let script = Script::new();
     let options = ListenOptions { backlog: 0, ..ListenOptions::default() };

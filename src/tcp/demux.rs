@@ -405,13 +405,15 @@ fn open(context: &mut Context<'_>, shard: &mut Shard, index: usize, segment: Seg
     {
         // Fast Open (RFC 7413, section 4.1.2). A SYN that brings the cookie of its address
         // comes from where it says: its data is taken, and the application gets the
-        // connection now. Any other gets a cookie for the next time.
-        let cookie = fastopen::cookie(keys, tuple.remote.ip());
-        if brought == cookie {
+        // connection now. Any other gets a cookie for the next time, and so does one whose
+        // cookie was made with the key before.
+        let cookie = fastopen::cookie(keys, tuple.remote.ip(), context.now);
+        if fastopen::check(keys, tuple.remote.ip(), brought, context.now) {
             conn.early = true;
             let taken = conn.rcv.insert(&context.inner.memory, 1, segment.payload);
             conn.counted.bytes_received += taken.advanced;
-        } else {
+        }
+        if brought != cookie {
             conn.cookie_to_give = Some(cookie);
         }
     }

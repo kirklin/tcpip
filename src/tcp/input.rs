@@ -391,6 +391,10 @@ fn synchronized(context: &mut Context<'_>, conn: &mut Tcb, mut seg: Segment) {
             conn.snd.wl2 = ack as u64;
             recovery::on_ack(context, conn, ack as u64, &seg, false, false);
             established(context, conn);
+            // Nobody takes the connection: it was reset, and that is all the peer hears.
+            if conn.state == State::Closed {
+                return;
+            }
         } else {
             output::refuse(context, &seg);
             return context.dropped(DropReason::State);

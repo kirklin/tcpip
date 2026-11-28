@@ -358,7 +358,8 @@ impl Receiver {
             start = self.nxt as i64;
         }
         let start = start as u64;
-        let limit = self.limit();
+        // Nothing comes after the peer's FIN.
+        let limit = self.fin.map_or(self.limit(), |fin| self.limit().min(fin));
         if start >= limit {
             taken.dropped = Some(DropReason::OutOfWindow);
             taken.out_of_order = self.has_gap();

@@ -120,6 +120,36 @@ fn an_answer_that_is_let_go_of_before_the_handshake_is_done_goes_out_whole() {
 }
 
 #[test]
+fn the_key_that_cookies_are_made_with_changes_every_day() {
+    let (mut script, listener) = server();
+    let cookie = cookie_of(&mut script);
+    drop(listener.try_accept());
+    // A day on, the cookie is still taken, and the answer brings one of the new key.
+    script.sleep(Duration::from_secs(24 * 3600));
+    while script.next_sent().is_some() {}
+    let mut peer = Peer::v4(80);
+    let answer = syn(&mut script, &mut peer, cookie, b"data");
+    assert_eq!(answer.ack, peer.seq.wrapping_add(4), "the data is taken");
+    let newer = answer.options.fast_open.expect("a cookie of the new key");
+    assert_ne!(newer, cookie);
+    // Another day on, the old one is not taken any more; the one of the day before is, with
+    // one of the key of this day.
+    script.sleep(Duration::from_secs(24 * 3600));
+    while script.next_sent().is_some() {}
+    let mut late = Peer::new("10.0.0.2:40001", "10.0.0.1:80");
+    assert_eq!(syn(&mut script, &mut late, cookie, b"data").ack, late.seq);
+    let mut fresh = Peer::new("10.0.0.2:40002", "10.0.0.1:80");
+    let answer = syn(&mut script, &mut fresh, newer, b"data");
+    assert_eq!(answer.ack, fresh.seq.wrapping_add(4));
+    let newest = answer.options.fast_open.expect("a cookie of the key of this day");
+    assert!(newest != newer && newest != cookie);
+    // That one is taken without another.
+    let mut current = Peer::new("10.0.0.2:40003", "10.0.0.1:80");
+    let answer = syn(&mut script, &mut current, newest, b"data");
+    assert_eq!((answer.ack, answer.options.fast_open), (current.seq.wrapping_add(4), None));
+}
+
+#[test]
 fn a_cookie_that_is_not_the_stacks_own_brings_no_data_in() {
     let (mut script, listener) = server();
     let mut peer = Peer::v4(80);
