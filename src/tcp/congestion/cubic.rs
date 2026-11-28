@@ -135,6 +135,26 @@ impl Cubic {
     /// takes clearly longer than the one before, then at a quarter of that pace for a few
     /// rounds, in which a round trip that is short again takes slow start up again.
     fn start_slowly(&mut self, mut start: HyStart, sample: &RateSample, sender: &Sender) {
+        if sample.delivered > 0 && sample.prior_delivered >= start.round {
+            // Data that was sent after the round began is acknowledged: the round is over,
+            // and the next one begins with this acknowledgment (RFC 9406, section 4.2), as
+            // with Linux. The acknowledgments of the first window are all of one round.
+            start.round = sender.delivered;
+            if let Some(conservative) = &mut start.conservative {
+                conservative.rounds += 1;
+                if conservative.rounds >= CSS_ROUNDS {
+                    // The round trips stayed long: congestion avoidance from here on, on a
+                    // curve that flattens here (RFC 9438, section 4.10).
+                    self.threshold = self.window;
+                    self.prior = self.window;
+                    self.start = None;
+                    return;
+                }
+            }
+            start.last = start.current;
+            start.current = None;
+            start.samples = 0;
+        }
         if sender.window_limited && sample.acked > 0 {
             let limit = if sender.paced { u32::MAX } else { BURST_LIMIT.saturating_mul(self.mss) };
             let growth = sample.delivered.min(limit);
@@ -164,24 +184,6 @@ impl Cubic {
                 }
                 _ => {}
             }
-        }
-        if sample.delivered > 0 && sample.prior_delivered >= start.round {
-            // Data that was sent after the round began is acknowledged: the round is over.
-            start.round = sender.delivered;
-            if let Some(conservative) = &mut start.conservative {
-                conservative.rounds += 1;
-                if conservative.rounds >= CSS_ROUNDS {
-                    // The round trips stayed long: congestion avoidance from here on, on a
-                    // curve that flattens here (RFC 9438, section 4.10).
-                    self.threshold = self.window;
-                    self.prior = self.window;
-                    self.start = None;
-                    return;
-                }
-            }
-            start.last = start.current;
-            start.current = None;
-            start.samples = 0;
         }
         self.start = Some(start);
     }
@@ -758,21 +760,34 @@ mod tests {
         assert!(!start.conservative());
         assert_eq!(start.cubic.window(), 160_000);
         // 57 ms is not, once eight acknowledgments of the round have said so: the first of
-        // them still belongs to the round before.
+        // them begins the round.
         let mut start = started();
         let sent_at = start.delivered;
-        for _ in 0..8 {
+        for _ in 0..7 {
             start.one(sent_at, 57);
         }
         assert!(!start.conservative());
         start.one(sent_at, 57);
         assert!(start.conservative());
-        assert_eq!(start.cubic.window(), 89_000);
+        assert_eq!(start.cubic.window(), 88_000);
         // From here on the window grows by a quarter of what is acknowledged.
-        for _ in 0..71 {
+        for _ in 0..72 {
             start.one(sent_at, 57);
         }
-        assert_eq!((start.cubic.window(), start.cubic.slow_start_threshold()), (89_000 + 71 * 250, u32::MAX));
+        assert_eq!((start.cubic.window(), start.cubic.slow_start_threshold()), (88_000 + 72 * 250, u32::MAX));
+    }
+
+    #[test]
+    fn the_acknowledgments_of_the_first_window_are_one_round() {
+        // The packets of the first window wait behind one another: those behind the first
+        // take longer, and are not held against it.
+        let mut start = Start::new(true);
+        start.one(0, 50);
+        for _ in 1..10 {
+            start.one(0, 60);
+        }
+        assert!(!start.conservative());
+        assert_eq!(start.cubic.window(), 20_000);
     }
 
     #[test]
@@ -796,10 +811,11 @@ mod tests {
         start.round(80, 60);
         assert!(start.conservative());
         let window = start.cubic.window();
-        // The first acknowledgment that took 50 ms again still adds a quarter of itself.
+        // Once eight acknowledgments of a round have taken 50 ms again; until then each adds
+        // a quarter of itself.
         start.round(100, 50);
         assert!(!start.conservative());
-        assert_eq!(start.cubic.window(), window + 250 + 99_000);
+        assert_eq!(start.cubic.window(), window + 8 * 250 + 92_000);
         assert_eq!(start.cubic.slow_start_threshold(), u32::MAX);
         // And a longer one slows it down again.
         start.round(100, 60);
@@ -821,7 +837,7 @@ mod tests {
         let window = start.cubic.window();
         assert_eq!(start.cubic.slow_start_threshold(), window);
         assert!(start.cubic.start.is_none());
-        assert_eq!(window, 80_000 + 9_000 + (71 + 4 * 80 + 1) * 250);
+        assert_eq!(window, 80_000 + 8_000 + (72 + 4 * 80) * 250);
         // Congestion avoidance on a curve that flattens here.
         start.one(sent_at, 60);
         let stage = start.cubic.stage.unwrap();
