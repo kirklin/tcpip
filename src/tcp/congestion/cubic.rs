@@ -312,7 +312,9 @@ impl Congestion for Cubic {
                 // A mark takes the window down to one packet if need be, a loss to two (RFC
                 // 9438, figure 5).
                 let target = if event == CongestionEvent::Ecn { reduced.max(self.mss) } else { self.threshold };
-                self.reduction = Some(Prr::new(target, sender));
+                let reduction = Prr::new(target, sender);
+                self.window = reduction.opening(self.window, sender);
+                self.reduction = Some(reduction);
             }
         }
     }

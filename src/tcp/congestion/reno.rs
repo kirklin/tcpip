@@ -81,7 +81,11 @@ impl Congestion for Reno {
                 self.reduction = None;
                 self.window = sender.in_flight.saturating_add(self.mss);
             }
-            CongestionEvent::Loss | CongestionEvent::Ecn => self.reduction = Some(Prr::new(self.threshold, sender)),
+            CongestionEvent::Loss | CongestionEvent::Ecn => {
+                let reduction = Prr::new(self.threshold, sender);
+                self.window = reduction.opening(self.window, sender);
+                self.reduction = Some(reduction);
+            }
         }
     }
 

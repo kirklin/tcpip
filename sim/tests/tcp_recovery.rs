@@ -167,6 +167,32 @@ fn one_report_of_later_data_gives_the_missing_segment_a_quarter_of_a_round_trip(
 }
 
 #[test]
+fn a_repair_that_the_timer_begins_sends_one_segment_again_at_first() {
+    let mut flow = Flow::new(true, false, reno());
+    flow.write(10);
+    flow.sent();
+    flow.at(100);
+    // The fourth segment arrives, the three before it do not.
+    flow.ack(0, &[(3, 4)]);
+    assert_eq!(flow.sent(), []);
+    // When their time is up they count as lost, with no acknowledgment to say what was
+    // delivered: the reduction begins with the first of them, as one would after an
+    // acknowledgment that delivered a packet.
+    assert_eq!(flow.sent_until(125), [(125, 0)]);
+    let info = flow.stream.info();
+    assert_eq!((info.recoveries, info.bytes_lost, info.slow_start_threshold), (1, 3000, 5000));
+    // What is delivered from then on lets the others go: in proportion while more is in
+    // flight than the new window, and as much as is delivered once less is (RFC 9937).
+    flow.at(130);
+    for right in 5..=6 {
+        flow.ack(0, &[(3, right)]);
+    }
+    assert_eq!(flow.sent(), []);
+    flow.ack(0, &[(3, 7)]);
+    assert_eq!(flow.sent_numbers(), [1]);
+}
+
+#[test]
 fn data_that_arrives_late_widens_the_time_given_to_later_reports() {
     let mut flow = Flow::new(true, false, reno());
     flow.write(3);

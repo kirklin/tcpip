@@ -30,6 +30,13 @@ impl Prr {
         self.target
     }
 
+    /// The window as the reduction begins, before an acknowledgment has said what was
+    /// delivered: what is in flight, and room for what goes out again first. A reduction that
+    /// a timer begins, which no acknowledgment comes with, starts so, as Linux starts it.
+    pub fn opening(&self, window: u32, sender: &Sender) -> u32 {
+        window.min(sender.in_flight.saturating_add(sender.mss))
+    }
+
     /// Notes that `bytes` bytes were sent.
     pub fn on_sent(&mut self, bytes: u32) {
         self.out += u64::from(bytes);
