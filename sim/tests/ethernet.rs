@@ -202,10 +202,15 @@ fn hosts_tried_one_after_another_take_no_more_room_than_the_neighbors_have() {
     let socket = script.stack.udp_bind(Local::Port(53), UdpOptions::default()).unwrap();
     let host = |index: u32| SocketAddr::new(IpAddr::V4(Ipv4Addr::from(0x0a02_0000 + index)), 4000);
     // Every host of a large prefix, none of which is there.
+    let mut asked = 0;
     for index in 0..5000 {
         socket.try_send(&[Datagram::to(host(index), Bytes::from_static(b"anyone?"))]).unwrap();
+        if index % 500 == 0 {
+            asked += frames(&mut script).len();
+        }
     }
-    assert_eq!(frames(&mut script).len(), 4096, "as many are asked for as the interface remembers");
+    asked += frames(&mut script).len();
+    assert_eq!(asked, 4096, "as many are asked for as the interface remembers");
     assert_eq!(drops(&script, DropReason::Neighbor), 5000 - 4096);
     // Those that never answer are given up and forgotten: there is room again.
     script.sleep(Duration::from_secs(3));
