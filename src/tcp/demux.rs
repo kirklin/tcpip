@@ -298,7 +298,10 @@ fn lingering(context: &mut Context<'_>, shard: &mut Shard, segment: &Segment) ->
         // A reset does not end the lingering (RFC 1337).
         return false;
     }
-    if flags.contains(Flags::SYN) && !flags.contains(Flags::ACK) {
+    // A SYN that a listener takes opens a new connection in place of the old one. Without
+    // a listener there is nothing for it to open, and the record stays: otherwise a SYN
+    // that guesses no more than half the sequence space would end it.
+    if flags.contains(Flags::SYN) && !flags.contains(Flags::ACK) && context.inner.listeners.find(segment.tuple.local).is_some() {
         let newer_timestamp = match (record.timestamps, segment.options.timestamp) {
             (Some((_, recent)), Some((value, _))) => before(recent, value),
             _ => false,
@@ -308,14 +311,22 @@ fn lingering(context: &mut Context<'_>, shard: &mut Shard, segment: &Segment) ->
             return true;
         }
     }
+    // The latest timestamp of the peer is the one to echo.
+    if let (Some((_, recent)), Some((value, _))) = (&mut record.timestamps, segment.options.timestamp)
+        && !before(value, *recent)
+    {
+        *recent = value;
+    }
     // Anything else that takes sequence space is acknowledged, and a FIN that is sent again
-    // starts the wait anew.
+    // starts the wait anew. The acknowledgment carries the timestamps the connection used.
     if segment.seq_len() > 0 || segment.seq != record.rcv_nxt {
         if flags.contains(Flags::FIN) {
             record.expires = context.now + LINGER;
         }
         let (seq, ack, marks) = (record.snd_nxt, record.rcv_nxt, record.marks);
-        output::bare(context, &segment.tuple, seq, ack, Flags::ACK, marks);
+        let clock = context.now.as_millis() as u32;
+        let options = Options { timestamp: record.timestamps.map(|(offset, recent)| (clock.wrapping_add(offset), recent)), ..Options::default() };
+        output::bare_with(context, &segment.tuple, seq, ack, Flags::ACK, marks, options);
     }
     false
 }

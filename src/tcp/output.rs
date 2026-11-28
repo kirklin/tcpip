@@ -160,11 +160,16 @@ impl Marks {
 
 /// Sends a segment without options or data between the two ends of `tuple`.
 pub(crate) fn bare(context: &mut Context<'_>, tuple: &Tuple, seq: u32, ack: u32, flags: Flags, marks: Marks) {
+    bare_with(context, tuple, seq, ack, flags, marks, Options::default());
+}
+
+/// Sends a segment without data between the two ends of `tuple`, with `options`.
+pub(crate) fn bare_with(context: &mut Context<'_>, tuple: &Tuple, seq: u32, ack: u32, flags: Flags, marks: Marks, options: Options) {
     let config = context.config.clone();
     let Ok(path) = ip::route(&config, tuple.remote.ip(), Some(tuple.local.ip()), None) else {
         return context.dropped(DropReason::NoRoute);
     };
-    let head = Head { seq, ack, flags, window: 0, options: Options::default() };
+    let head = Head { seq, ack, flags, window: 0, options };
     if flags.contains(Flags::RST) {
         context.inner.stats.tcp.resets_sent.fetch_add(1, Ordering::Relaxed);
     }

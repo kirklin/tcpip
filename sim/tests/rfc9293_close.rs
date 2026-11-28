@@ -167,6 +167,49 @@ fn may_2_a_syn_reopens_a_connection_that_lingers() {
 }
 
 #[test]
+fn a_syn_that_nothing_listens_for_leaves_the_lingering_as_it_is() {
+    // The stack opened the connection, and closed it first.
+    let mut script = Script::new();
+    let stream = script.stack.tcp_connect(Some("10.0.0.1:5000".parse().unwrap()), "10.0.0.2:6000".parse().unwrap(), TcpOptions::default()).into_stream().unwrap();
+    script.collect();
+    let mut peer = Peer::new("10.0.0.2:6000", "10.0.0.1:5000");
+    peer.take(&mut script);
+    stream.try_shutdown().unwrap();
+    script.collect();
+    assert!(peer.expect(&mut script).flags.contains(FIN));
+    peer.send(&mut script, FIN | ACK, b"");
+    assert_eq!(peer.expect(&mut script).flags, ACK);
+    assert_eq!(stream.info().state, State::TimeWait);
+    // A SYN beyond everything the connection used, as anyone may send who guesses half the
+    // sequence space: it is acknowledged, and the connection lingers on.
+    let mut forged = Peer::new("10.0.0.2:6000", "10.0.0.1:5000");
+    forged.seq = peer.seq.wrapping_add(5000);
+    forged.send(&mut script, SYN, b"");
+    let ack = peer.expect(&mut script);
+    assert_eq!((ack.flags, ack.ack), (ACK, peer.seq));
+    peer.seq -= 1;
+    peer.send(&mut script, FIN | ACK, b"");
+    assert_eq!(peer.expect(&mut script).flags, ACK, "the FIN that is sent again is acknowledged as before");
+}
+
+#[test]
+fn a_connection_that_lingers_answers_with_its_timestamps() {
+    let (mut script, mut peer, _stream) = lingering(|peer| peer.timestamps = true);
+    script.sleep(secs(1));
+    peer.seq -= 1;
+    peer.send(&mut script, FIN | ACK, b"");
+    let ack = peer.expect(&mut script);
+    let (value, echo) = ack.options.timestamp.expect("the timestamps the connection used");
+    assert_eq!(echo, peer.timestamp(&script));
+    // A second later the clock has moved on, and the echo with the peer's.
+    script.sleep(secs(1));
+    peer.seq -= 1;
+    peer.send(&mut script, FIN | ACK, b"");
+    let (later, echo) = peer.expect(&mut script).options.timestamp.unwrap();
+    assert_eq!((later.wrapping_sub(value), echo), (1000, peer.timestamp(&script)));
+}
+
+#[test]
 fn shld_4_timestamps_tell_a_new_connection_from_an_old_one() {
     let (mut script, peer, stream) = lingering(|peer| peer.timestamps = true);
     drop(stream);
