@@ -1,0 +1,95 @@
+# The tests, the lints and the documentation on every push to main and every pull request. The
+# tests against the kernel's TCP make real interfaces, as root, on the machines of xtun's
+# scripts: `scripts/` runs those.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+          - macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: Default features
+        run: cargo test --release --locked --workspace
+      - name: No features
+        run: cargo test --release --locked --no-default-features
+      - name: Every feature
+        run: cargo test --release --locked --workspace --all-features
+
+  # Threads at work on the same connections and sockets, in the schedules that shuttle draws.
+  shuttle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: Tests under shuttle
+        run: cargo test --release --locked -p tcpip-sim --test shuttle
+        env:
+          RUSTFLAGS: --cfg tcpip_shuttle
+
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --component clippy --no-self-update && rustup default stable
+      - name: Clippy
+        run: |
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --locked --manifest-path bench/Cargo.toml --all-targets -- -D warnings
+      - name: Documentation
+        run: |
+          cargo doc --locked --workspace --no-deps --all-features
+          cargo doc --locked --manifest-path bench/Cargo.toml --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Fuzz targets
+        run: cargo check --locked --manifest-path fuzz/Cargo.toml
+
+  # The library and its simulations on the oldest Rust that the manifest names. The bench and
+  # the fuzz targets are workspaces of their own, outside this promise.
+  oldest-rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust
+        run: |
+          oldest=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "tcpip") | .rust_version')
+          rustup toolchain install "$oldest" --profile minimal --no-self-update && rustup default "$oldest"
+      - name: Tests
+        run: cargo test --release --locked --workspace --all-features

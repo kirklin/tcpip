@@ -87,4 +87,4 @@ cargo test --workspace
 
 ![Against nine kernels](assets/systems.svg)
 
-`node scripts/linux.ts`, `android.ts`, `apple.ts`, `vm.ts <system>` and `windows.ts <user@address>` run the tests on each system.
+`node scripts/linux.ts`, `android.ts`, `apple.ts`, `vm.ts <system>` and `windows.ts <user@address>` run the tests on each system. They make their machines with the scripts of [xtun](https://github.com/kirklin/xtun), and expect a checkout of it next to this one, at `../xtun`.
