@@ -157,6 +157,24 @@ fn a_packet_with_a_wrong_checksum_is_left_out_of_its_run() {
 }
 
 #[test]
+fn a_packet_with_a_wrong_checksum_says_nothing_about_the_window() {
+    let (mut script, mut peer, stream) = established();
+    let first = piece(&script, &peer, 0, 100, ACK).build();
+    // The second says that the window is nearly closed, and a bit of its payload flips on
+    // the way: what it says is not believed.
+    let mut second = piece(&script, &peer, 100, 100, ACK | PSH);
+    second.window = 7;
+    let mut second = second.build();
+    let last = second.len() - 1;
+    second[last] ^= 0x10;
+    assert_eq!(batch(&mut script, &[first, second]), (2, 1));
+    assert_eq!(script.stack.stats().dropped(DropReason::TransportChecksum), 1);
+    sent(&mut script, &mut peer);
+    assert_eq!(stream.info().peer_window, 65_535);
+    assert_eq!(script.read(&stream).len(), 100);
+}
+
+#[test]
 fn a_joined_segment_is_no_longer_than_a_segment_can_be() {
     let (mut script, mut peer, stream) = Script::established_with(ListenOptions::default(), |peer| peer.wscale = Some(7));
     let frames: Vec<Vec<u8>> = (0..50).map(|index| piece(&script, &peer, index * 1460, 1460, ACK).build()).collect();

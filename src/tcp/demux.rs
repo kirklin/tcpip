@@ -32,6 +32,9 @@ struct Piece<'a> {
     sum: Option<Sum>,
     /// How many packets the bytes stand for.
     packets: u32,
+    /// What its packet says of the window and the flags: it holds once the checksum does.
+    window: u16,
+    flags: Flags,
 }
 
 /// A segment of a batch: one packet, or several of one connection that follow one another
@@ -165,8 +168,12 @@ impl<'a> Batch<'a> {
                 let joined = &mut self.entries[index].segment;
                 joined.len += segment.len;
                 joined.packets += 1;
-                joined.flags = header.flags;
-                joined.window = header.window;
+                // A packet whose checksum is right says what holds of the window and the
+                // flags; that of one still to be checked comes with its piece.
+                if handed.is_some() {
+                    joined.flags = header.flags;
+                    joined.window = header.window;
+                }
                 index
             }
             None => {
@@ -182,7 +189,7 @@ impl<'a> Batch<'a> {
             None if data.is_empty() => {}
             None => {
                 self.lent += data.len();
-                entry.pieces.push(Piece { lent: data, sum, packets });
+                entry.pieces.push(Piece { lent: data, sum, packets, window: header.window, flags: header.flags });
             }
         }
     }
@@ -206,8 +213,9 @@ impl<'a> Batch<'a> {
                 segments.push(entry.segment);
                 continue;
             }
-            // The pieces become one segment. A piece whose checksum is wrong is left out,
-            // and what follows it is a segment of its own.
+            // The pieces become one segment, with the window and the flags of the last of
+            // them. A piece whose checksum is wrong is left out, and what follows it is a
+            // segment of its own.
             let whole = entry.segment;
             let mut offset = 0;
             let mut segment = part_of(&whole, 0, whole.flags);
@@ -217,7 +225,6 @@ impl<'a> Batch<'a> {
                 if piece.sum.is_some_and(|header| header.combine(sum).fold() != 0xffff) {
                     context.dropped(DropReason::TransportChecksum);
                     if segment.len > 0 {
-                        segment.flags = Flags::ACK;
                         segments.push(segment);
                     }
                     segment = part_of(&whole, offset + len, whole.flags);
@@ -225,6 +232,8 @@ impl<'a> Batch<'a> {
                     blocks.take_into(place, &mut |chunk| segment.payload.push(chunk));
                     segment.len += len;
                     segment.packets += piece.packets;
+                    segment.window = piece.window;
+                    segment.flags = piece.flags;
                 }
                 offset += len;
             }
