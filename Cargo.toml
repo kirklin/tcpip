@@ -12,8 +12,9 @@ repository = "https://github.com/kirklin/tcpip"
 readme = "README.md"
 keywords = ["tcp", "udp", "ip", "network", "userspace"]
 categories = ["network-programming", "asynchronous"]
-# The scripts run the tests on other systems from a checkout, next to one of xtun.
-exclude = ["scripts/"]
+# What runs the tests of a checkout: the workflow of CI, and the scripts that run them on
+# other systems next to a checkout of xtun.
+exclude = [".github/", "scripts/"]
 
 [features]
 default = ["tokio"]
