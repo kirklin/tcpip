@@ -121,8 +121,8 @@ pub(crate) struct TimeWait {
 /// What waits in the timer wheel of a shard.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Timer {
-    /// A connection, and the moment it was put in for. A connection that has since been put
-    /// in for an earlier moment has no use for this one.
+    /// A connection, and the moment it was put in for. A connection that no longer counts on
+    /// that moment has no use for this one.
     Conn(ConnId, u64),
     TimeWait(Tuple),
 }
@@ -272,6 +272,7 @@ impl Shard {
         if let Some(probe) = &context.inner.probe {
             super::probe::report(probe.as_ref(), context.now, &mut conn);
         }
+        self.catch_up(context.now);
         let id = conn.id;
         match conn.state {
             State::Closed | State::TimeWait => {
@@ -304,7 +305,7 @@ impl Shard {
                 } else {
                     // The application still holds the connection: what it has not read waits
                     // for it, and nothing else happens here any more.
-                    conn.wheel_at = None;
+                    conn.wheel.clear();
                     self.slab.put(id, conn);
                 }
             }
@@ -316,14 +317,29 @@ impl Shard {
     }
 
     /// Makes sure the timer wheel fires no later than the earliest moment the connection
-    /// waits for. A moment that has moved back needs nothing: when the wheel fires early, the
-    /// connection is put in again.
+    /// waits for. A moment that the connection waits for in the wheel already and that comes
+    /// no later needs nothing: when the wheel fires early, the connection is put in again.
+    /// Only a moment before all of those goes into the wheel, so a timer that lies far ahead
+    /// waits in it once, however often the nearer ones come and go.
     fn schedule(&mut self, conn: &mut Tcb) {
         let Some(earliest) = conn.timers.earliest() else { return };
         let at = ceil_millis(earliest);
-        if conn.wheel_at.is_none_or(|waiting| at < waiting) {
-            conn.wheel_at = Some(at);
-            self.wheel.insert(at, Timer::Conn(conn.id, at));
+        if conn.wheel.first().is_some_and(|waiting| *waiting <= at) {
+            return;
+        }
+        self.wheel.insert(at, Timer::Conn(conn.id, at));
+        if conn.wheel.len() == conn.wheel.inline_size() {
+            conn.wheel.pop();
+        }
+        conn.wheel.insert(0, at);
+    }
+
+    /// Moves the timer wheel on to `now` while nothing in it is due: a shard that had no
+    /// timers for a while puts the next ones where they belong from the present moment on.
+    fn catch_up(&mut self, now: Instant) {
+        let now = now.as_millis();
+        if self.wheel.next().is_none_or(|next| next > now) {
+            self.wheel.advance(now, &mut Vec::new());
         }
     }
 
@@ -344,5 +360,67 @@ impl Shard {
         let mut fired = Vec::new();
         self.wheel.advance(now.as_millis(), &mut fired);
         fired
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::random::Keys;
+    use crate::tcp::TcpOptions;
+
+    fn shard(now: Instant) -> ShardCell {
+        ShardCell::new(Keys::new([1; 32]).tables, now, Arc::new(Alarm::default()))
+    }
+
+    fn conn(now: Instant) -> Tcb {
+        let tuple = Tuple { local: "10.0.0.1:80".parse().unwrap(), remote: "10.0.0.2:40000".parse().unwrap() };
+        Tcb::new(tuple, State::Established, TcpOptions::default(), 1, 1500, now)
+    }
+
+    /// Hands the connection what the wheel fires by `now`, as a shard does.
+    fn fire(shard: &mut Shard, conn: &mut Tcb, now: Instant) {
+        for timer in shard.expire(now) {
+            let Timer::Conn(_, at) = timer else { panic!("{timer:?}") };
+            if let Some(place) = conn.wheel.iter().position(|waiting| *waiting == at) {
+                conn.wheel.remove(place);
+            }
+        }
+    }
+
+    #[test]
+    fn a_timer_far_ahead_waits_in_the_wheel_once_while_nearer_ones_come_and_go() {
+        let start = Instant::from_secs(1);
+        let cell = shard(start);
+        let mut shard = cell.lock();
+        let mut conn = conn(start);
+        conn.timers.keepalive = Some(start + Duration::from_secs(7200));
+        shard.schedule(&mut conn);
+        let mut now = start;
+        for _ in 0..1000 {
+            now = now + Duration::from_millis(50);
+            conn.timers.delayed_ack = Some(now + Duration::from_millis(40));
+            shard.schedule(&mut conn);
+            fire(&mut shard, &mut conn, now + Duration::from_millis(40));
+            conn.timers.delayed_ack = None;
+            shard.schedule(&mut conn);
+        }
+        assert_eq!(shard.wheel.len(), 1, "the keepalive and nothing else");
+        assert_eq!(&conn.wheel[..], [ceil_millis(start + Duration::from_secs(7200))]);
+    }
+
+    #[test]
+    fn a_shard_that_had_no_timers_puts_the_next_one_where_it_belongs() {
+        let cell = shard(Instant::ZERO);
+        let mut shard = cell.lock();
+        let mut conn = conn(Instant::ZERO);
+        let now = Instant::from_secs(10 * 24 * 3600);
+        shard.catch_up(now);
+        conn.timers.delayed_ack = Some(now + Duration::from_millis(40));
+        shard.schedule(&mut conn);
+        // The wheel points at the timer, not at a slot that began long ago.
+        assert_eq!(shard.wheel.next(), Some(ceil_millis(now + Duration::from_millis(40))));
     }
 }

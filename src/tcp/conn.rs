@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::task::Waker;
 use std::time::Duration;
 
+use smallvec::SmallVec;
+
 use super::congestion::{self, Congestion};
 use super::listen::Listener;
 use super::pmtu::{self, Search};
@@ -235,8 +237,9 @@ pub(crate) struct Tcb {
     /// Whether segments for the two ends of the connection are still handed to it.
     pub in_table: bool,
     pub timers: Timers,
-    /// The moment the connection waits for in the timer wheel of its shard, in milliseconds.
-    pub wheel_at: Option<u64>,
+    /// The moments the connection waits for in the timer wheel of its shard, in milliseconds,
+    /// the earliest first. One it has forgotten fires for nothing.
+    pub wheel: SmallVec<[u64; 3]>,
     /// What the probe of the stack was last told of the connection.
     pub told: Told,
     /// Which of the connections that their applications have let go of this one is; none
@@ -412,7 +415,7 @@ impl Tcb {
             shard: 0,
             in_table: false,
             timers: Timers::default(),
-            wheel_at: None,
+            wheel: SmallVec::new(),
             told: Told::new(),
             let_go: None,
             probe: None,

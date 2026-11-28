@@ -530,11 +530,11 @@ pub(crate) fn expire(context: &mut Context<'_>) {
             match timer {
                 Timer::Conn(id, at) => {
                     let Some(mut conn) = shard.take(id) else { continue };
-                    if conn.wheel_at != Some(at) {
+                    let Some(place) = conn.wheel.iter().position(|waiting| *waiting == at) else {
                         shard.put(conn);
                         continue;
-                    }
-                    conn.wheel_at = None;
+                    };
+                    conn.wheel.remove(place);
                     output::expired(context, &mut conn);
                     shard.settle(context, conn);
                 }
