@@ -120,7 +120,19 @@ struct Waiting {
     /// Fragments of it overlapped: whatever else arrives of it is dropped until its time is
     /// up (RFC 5722).
     spoiled: bool,
+    /// A bit for each value of the ECN field that a fragment of it carried.
+    ecn: u8,
 }
+
+/// The value of the ECN field of a fragment, from its IP header on.
+fn ecn_of(packet: &[u8]) -> u8 {
+    if packet[0] >> 4 == 6 { (packet[1] >> 4) & 3 } else { packet[1] & 3 }
+}
+
+/// The bits of [`Waiting::ecn`]: a fragment that is not ECN-capable, and one that a router
+/// marked.
+const NOT_ECT: u8 = 1 << 0;
+const CE: u8 = 1 << 3;
 
 /// The fragments that wait.
 #[derive(Debug)]
@@ -214,6 +226,7 @@ impl Reassembly {
                 memory: PER_PACKET,
                 order: self.begun,
                 spoiled: false,
+                ecn: 0,
             };
             self.waiting.insert(key, waiting);
             self.memory += PER_PACKET;
@@ -252,13 +265,26 @@ impl Reassembly {
             charge += fragment.head.len() + waiting.quote.len();
         }
         waiting.pieces.insert(at, Piece { start: fragment.offset, data: Bytes::copy_from_slice(fragment.payload) });
+        waiting.ecn |= 1 << ecn_of(fragment.packet);
         waiting.memory += charge;
         self.memory += charge;
         counted.charge(charge as u64);
         let whole = waiting.head.is_some() && waiting.total.is_some_and(|total| waiting.pieces.iter().map(|piece| piece.data.len()).sum::<usize>() == total);
         if whole {
             let waiting = self.forget(counted, &key).expect("the packet waits");
-            return Outcome::Whole(assemble(&key, waiting));
+            // The headers of the first fragment and the payload of all: a packet that would
+            // be longer than a packet can be, though no fragment was, is none.
+            let head = waiting.head.as_ref().expect("the first fragment has arrived").len() - if v6 { ipv6::HEADER_LEN } else { 0 };
+            let total = waiting.total.expect("the last fragment has arrived");
+            // The fragments of a packet left with one ECN field, which routers may have
+            // marked: a mark on one is a mark on the packet, and fragments that were not all
+            // ECN-capable cannot be (RFC 3168, section 5.3), as Linux has it.
+            let mixed = waiting.ecn & NOT_ECT != 0 && waiting.ecn != NOT_ECT;
+            if head + total > LARGEST || mixed {
+                return Outcome::Dropped(DropReason::Reassembly);
+            }
+            let marked = waiting.ecn & CE != 0;
+            return Outcome::Whole(assemble(&key, waiting, marked));
         }
         // Over the limit, the packets that have waited longest make room.
         while self.memory > LIMIT {
@@ -312,8 +338,9 @@ impl Reassembly {
     }
 }
 
-/// The whole packet of fragments that have all arrived.
-fn assemble(key: &Key, waiting: Waiting) -> Vec<u8> {
+/// The whole packet of fragments that have all arrived, with the ECN field marked if
+/// `marked` says so.
+fn assemble(key: &Key, waiting: Waiting, marked: bool) -> Vec<u8> {
     let mut packet = waiting.head.expect("the first fragment has arrived");
     let head = packet.len();
     let total = waiting.total.expect("the last fragment has arrived");
@@ -327,6 +354,9 @@ fn assemble(key: &Key, waiting: Waiting) -> Vec<u8> {
         // no flags and no offset, and the checksum of that.
         packet[2..4].copy_from_slice(&((head + total) as u16).to_be_bytes());
         packet[6..8].copy_from_slice(&[0, 0]);
+        if marked {
+            packet[1] |= 3;
+        }
         packet[10..12].copy_from_slice(&[0, 0]);
         let checksum = Sum::ZERO.bytes(&packet[..head]).checksum();
         packet[10..12].copy_from_slice(&checksum.to_be_bytes());
@@ -335,6 +365,9 @@ fn assemble(key: &Key, waiting: Waiting) -> Vec<u8> {
         packet[waiting.named_at] = waiting.next;
         let payload = (head - ipv6::HEADER_LEN + total) as u16;
         packet[4..6].copy_from_slice(&payload.to_be_bytes());
+        if marked {
+            packet[1] |= 3 << 4;
+        }
     }
     packet
 }
@@ -415,6 +448,57 @@ mod tests {
         assert_eq!(reassembly.expire(&memory, now + TIMEOUT_V4, &mut expired), 1);
         assert!(expired.is_empty());
         assert_eq!((reassembly.len(), memory.used()), (0, 0));
+    }
+
+    #[test]
+    fn a_first_fragment_whose_header_makes_the_packet_too_long_spoils_it() {
+        // The last fragment, with a header of twenty bytes, ends just within the largest
+        // packet; the first one comes later with options in its header that take it beyond.
+        let payload = vec![9u8; 65_512];
+        let short = header(1500, false, 64_000);
+        let mut long = vec![0u8; 60];
+        let mut first = ipv4::Header::new("10.0.0.2".parse().unwrap(), "10.0.0.1".parse().unwrap(), 17, 1480);
+        first.header_len = 60;
+        first.total_len = 1540;
+        first.more_fragments = true;
+        first.emit(&[1; 40], &mut long);
+        let (mut reassembly, memory) = fresh();
+        let now = Instant::from_secs(1);
+        for start in (1480..64_000).step_by(1480) {
+            assert_eq!(reassembly.add(&memory, now, key(7), piece(&short, &payload, start..(start + 1480).min(64_000))), Outcome::Kept);
+        }
+        assert_eq!(reassembly.add(&memory, now, key(7), piece(&short, &payload, 64_000..65_512)), Outcome::Kept);
+        assert_eq!(reassembly.add(&memory, now, key(7), piece(&long, &payload, 0..1480)), Outcome::Dropped(DropReason::Reassembly));
+        assert_eq!((reassembly.len(), memory.used()), (0, 0));
+    }
+
+    #[test]
+    fn a_mark_on_a_fragment_marks_the_packet() {
+        let payload: Vec<u8> = (0..3000u32).map(|index| index as u8).collect();
+        let with = |ecn: u8| {
+            let mut head = header(1500, true, 0);
+            head[1] = ecn;
+            head[10..12].copy_from_slice(&[0, 0]);
+            let checksum = Sum::ZERO.bytes(&head).checksum();
+            head[10..12].copy_from_slice(&checksum.to_be_bytes());
+            head
+        };
+        let (capable, marked, not_capable) = (with(2), with(3), with(0));
+        let (mut reassembly, memory) = fresh();
+        let now = Instant::from_secs(1);
+        // One of two fragments of an ECN-capable packet was marked on its way.
+        assert_eq!(reassembly.add(&memory, now, key(1), piece(&capable, &payload, 0..1480)), Outcome::Kept);
+        let Outcome::Whole(packet) = reassembly.add(&memory, now, key(1), piece(&marked, &payload, 1480..3000)) else { panic!() };
+        let read = ipv4::Header::parse(&packet, true).unwrap();
+        assert_eq!(read.tos & 3, 3);
+        // Fragments of which some are ECN-capable and some are not.
+        assert_eq!(reassembly.add(&memory, now, key(2), piece(&not_capable, &payload, 0..1480)), Outcome::Kept);
+        assert_eq!(reassembly.add(&memory, now, key(2), piece(&marked, &payload, 1480..3000)), Outcome::Dropped(DropReason::Reassembly));
+        // Fragments that are none of them ECN-capable make a packet that is not.
+        assert_eq!(reassembly.add(&memory, now, key(3), piece(&not_capable, &payload, 0..1480)), Outcome::Kept);
+        let Outcome::Whole(packet) = reassembly.add(&memory, now, key(3), piece(&not_capable, &payload, 1480..3000)) else { panic!() };
+        assert_eq!(packet[1] & 3, 0);
+        assert_eq!(memory.used(), 0);
     }
 
     #[test]
