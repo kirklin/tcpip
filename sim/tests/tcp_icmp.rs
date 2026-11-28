@@ -204,6 +204,30 @@ fn shld_6_a_packet_that_is_too_big_for_the_path_goes_again_in_smaller_ones() {
 }
 
 #[test]
+fn a_packet_too_big_after_duplicate_acknowledgments_sends_everything_again() {
+    let (mut script, mut peer, stream) = Script::established();
+    let base = peer.ack;
+    script.write(&stream, &[5u8; 4380]);
+    let (_, first) = script.next_sent().unwrap();
+    while script.next_sent().is_some() {}
+    // A peer that reports nothing but duplicates tells of two packets beyond a gap.
+    for _ in 0..2 {
+        peer.send(&mut script, ACK, b"");
+    }
+    script.expect_nothing();
+    script.inject(&about(&first, too_big(1200)));
+    let again = data(&mut script, &mut peer);
+    assert_eq!(again.iter().map(|segment| segment.data.len()).collect::<Vec<_>>(), [1160, 1160, 1160, 900]);
+    assert_eq!(again[0].seq, base);
+    // What is on its way is what went again: the duplicates stood for packets of the old
+    // size, which count as lost now.
+    let info = stream.info();
+    assert_eq!((info.mss, info.in_flight, info.timeouts, info.recoveries), (1160, 4380, 0, 0));
+    peer.send(&mut script, ACK, b"");
+    assert_eq!((stream.info().in_flight, stream.info().send_queued), (0, 0));
+}
+
+#[test]
 fn a_router_that_names_no_size_means_the_next_one_down() {
     let (mut script, _peer, stream) = Script::established();
     script.write(&stream, &[5u8; 1460]);

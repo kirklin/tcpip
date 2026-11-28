@@ -720,7 +720,9 @@ pub(crate) fn send_again(conn: &mut Tcb, now: Instant) {
 /// said to the congestion control: until everything that is outstanding now is
 /// acknowledged, what counts as lost goes again and starts no reduction.
 fn resend_without_reduction(conn: &mut Tcb) {
-    let nxt = conn.snd.nxt;
+    let (una, nxt) = (conn.snd.una, conn.snd.nxt);
+    let records = &conn.snd.records;
+    let unreported = (nxt - una).saturating_sub(records.sacked + records.lost);
     let loss = &mut conn.snd.loss;
     loss.phase = Phase::Loss;
     loss.high = nxt;
@@ -729,6 +731,9 @@ fn resend_without_reduction(conn: &mut Tcb) {
     loss.hold_lost = false;
     loss.by_mark = false;
     loss.probe_end = None;
+    // Duplicate acknowledgments stand for packets beyond a gap: none of them is among what
+    // counts as lost now.
+    loss.reno_sacked = loss.reno_sacked.min(unreported);
     // Nothing was reduced for this, so there is nothing to take back either.
     loss.undo = None;
     loss.undo_retrans = None;
