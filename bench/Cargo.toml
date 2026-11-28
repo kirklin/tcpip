@@ -25,3 +25,6 @@ smoltcp = { version = "0.14", default-features = false, features = ["std", "medi
 tcpip = { path = "..", features = ["xtun"] }
 tokio = { version = "1.54", features = ["full"] }
 xtun = { version = "0.1.3", features = ["bytes"] }
+
+# A workspace of its own: smoltcp needs a newer Rust than the library and its simulations.
+[workspace]

@@ -1,5 +1,5 @@
 [workspace]
-members = ["sim", "bench"]
+members = ["sim"]
 
 [package]
 name = "tcpip"

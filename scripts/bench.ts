@@ -320,7 +320,7 @@ function main(): void {
     throw new Error(started.err);
   }
   console.log(shell("uname -r; nproc").out.split("\n").join(", "));
-  console.log(shell("cargo build --release --locked -p tcpip-bench 2>&1 | tail -1").out);
+  console.log(shell("cargo build --release --locked --manifest-path bench/Cargo.toml 2>&1 | tail -1").out);
   if (chosen.some((config) => config.process === "reflect")) {
     console.log(shell("cd /src/xtun && CARGO_TARGET_DIR=/target/xtun cargo build --release --locked -p xtun-bench 2>&1 | tail -1").out);
   }
