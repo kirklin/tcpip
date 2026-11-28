@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, PoisonError};
 use std::task::Waker;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use smallvec::SmallVec;
 use xtun_wire::checksum::Sum;
 use xtun_wire::{Checksum, Gso};
@@ -767,19 +767,47 @@ fn complete_checksum(head: &mut [u8], body: &[Bytes], start: usize, offset: usiz
 /// that. What a hook changed otherwise is in `egress`.
 fn hooks_out(context: &mut Context<'_>, path: &Path, egress: &mut Egress) -> Option<Option<Path>> {
     let ip_len = header_len(egress.dst) + if egress.router_alert && egress.dst.is_ipv4() { ipv4::ROUTER_ALERT.len() } else { 0 };
+    let total = ip_len + egress.header.len() + egress.body_len();
     let mut head: SmallVec<[u8; 128]> = SmallVec::from_elem(0, ip_len);
     emit_header(context.inner, path, egress, egress.header.len() + egress.body_len(), &mut head);
     head.extend_from_slice(&egress.header);
-    let rest: SmallVec<[&[u8]; 4]> = egress.body.iter().map(|piece| &piece[..]).collect();
+    // Where the transport header starts and what it is: behind the extension headers that
+    // an IPv6 packet carries in front of it, as one of MLD does.
+    let (transport, protocol) = match (path.src, egress.dst) {
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            let held = ipv6::Header::new(src, dst, egress.protocol, head.len() - ipv6::HEADER_LEN);
+            ipv6::walk(&head, &held).map_or((ip_len, egress.protocol), |upper| (upper.offset, upper.protocol))
+        }
+        _ => (ip_len, egress.protocol),
+    };
+    // The hooks see the ports and the checksum of the transport header, which a raw socket
+    // has at the start of its payload.
+    let needed = match protocol {
+        protocol::TCP => wire::tcp::HEADER_LEN,
+        protocol::UDP => wire::udp::HEADER_LEN,
+        _ => 4,
+    };
+    let mut rest = egress.body.clone();
+    while head.len() < (transport + needed).min(total) {
+        let piece = &mut rest[0];
+        let moved = ((transport + needed).min(total) - head.len()).min(piece.len());
+        head.extend_from_slice(&piece[..moved]);
+        piece.advance(moved);
+        if piece.is_empty() {
+            rest.remove(0);
+        }
+    }
+    let pieces: SmallVec<[&[u8]; 4]> = rest.iter().map(|piece| &piece[..]).collect();
     let points = [hook::Point::Output, hook::Point::Postrouting];
-    let (goes, changed) = forward::run(context, &points, &mut head, &rest, (ip_len, egress.protocol, true), egress.checksum, None, Some(path.interface.id));
-    drop(rest);
+    let (goes, changed) = forward::run(context, &points, &mut head, &pieces, (transport, protocol, true), egress.checksum, None, Some(path.interface.id));
+    drop(pieces);
     if !goes {
         return None;
     }
     if !changed {
         return Some(None);
     }
+    egress.body = rest;
     // What the hooks wrote into the headers is what goes out.
     let (src, dst, tos, hops): (IpAddr, IpAddr, u8, u8) = if head[0] >> 4 == 6 {
         let address = |at: usize| IpAddr::from(<[u8; 16]>::try_from(&head[at..at + 16]).expect("sixteen bytes"));
@@ -979,6 +1007,35 @@ fn send_fragments(context: &mut Context<'_>, path: &Path, mut egress: Egress, li
 /// checksum of an IPv4 header is written; nothing else is changed.
 pub(crate) fn send_whole(context: &mut Context<'_>, path: &Path, packet: Bytes, header_len: usize, owner: Owner) -> Result<()> {
     let iface = &path.interface;
+    // The checksum of an IPv4 header is the stack's to write, before the hooks see the
+    // header and change it along with what they change.
+    let checksummed = |header: &mut [u8]| {
+        header[10..12].copy_from_slice(&[0, 0]);
+        let checksum = Sum::ZERO.bytes(header).checksum();
+        header[10..12].copy_from_slice(&checksum.to_be_bytes());
+    };
+    let v4 = packet[0] >> 4 == 4;
+    let mut packet = packet;
+    let hooked = !context.config.hooks.is_empty();
+    if v4 && (hooked || iface.is_loopback()) {
+        let mut whole = packet.to_vec();
+        checksummed(&mut whole[..header_len]);
+        packet = Bytes::from(whole);
+    }
+    // The hooks see what a socket of the stack sends, and may change its headers.
+    if hooked && let Some(layout) = hook::layout(&packet) {
+        let cut = hook::head_len(layout.0, packet.len());
+        let mut head: SmallVec<[u8; 128]> = SmallVec::from_slice(&packet[..cut]);
+        let rest = [&packet[cut..]];
+        let points = [hook::Point::Output, hook::Point::Postrouting];
+        let (goes, changed) = forward::run(context, &points, &mut head, &rest, layout, Checksum::Valid, None, Some(iface.id));
+        if !goes {
+            return Ok(());
+        }
+        if changed {
+            packet = Bytes::from([&head[..], &packet[cut..]].concat());
+        }
+    }
     if iface.is_loopback() {
         let memory = packet.len();
         context.looped.push_back(Looped { bytes: packet, memory, checksum: Checksum::Unverified, gso: None });
@@ -991,10 +1048,8 @@ pub(crate) fn send_whole(context: &mut Context<'_>, path: &Path, packet: Bytes, 
     let link = iface.link_len();
     let mut head: SmallVec<[u8; 128]> = SmallVec::from_elem(0, link);
     head.extend_from_slice(&packet[..header_len]);
-    if packet[0] >> 4 == 4 {
-        head[link + 10..link + 12].copy_from_slice(&[0, 0]);
-        let checksum = Sum::ZERO.bytes(&head[link..]).checksum();
-        head[link + 10..link + 12].copy_from_slice(&checksum.to_be_bytes());
+    if v4 {
+        checksummed(&mut head[link..]);
     }
     let body = SmallVec::from_iter([packet.slice(header_len..)]);
     let queued = Queued { head, body, checksum: Checksum::Valid, gso: None, charge: 0, owner: Some(owner) };

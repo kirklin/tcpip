@@ -523,3 +523,65 @@ fn a_hook_changes_what_a_device_finishes_the_checksum_of() {
     assert_eq!(sent[0].parse().transport, Transport::Udp(53, 9999, vec![7u8; 3500]));
     assert_eq!((sent[1].parse().transport, sent[1].parse().tos), (Transport::Udp(53, 9999, b"small".to_vec()), 0x10));
 }
+
+#[test]
+fn a_hook_sees_the_transport_header_behind_extension_headers_and_in_the_payload_of_a_raw_socket() {
+    let router = Router::plain();
+    let hook = Arc::new(Recorder::default());
+    router.stack.set_hooks(vec![hook.clone()]);
+    let protocols = Arc::new(Mutex::new(Vec::new()));
+    let seen = protocols.clone();
+    hook.act(move |point, packet| {
+        if point == "output" {
+            seen.lock().unwrap().push((packet.protocol(), packet.dst_port()));
+            if packet.dst().is_ipv6() {
+                packet.set_src("fd00::77".parse().unwrap());
+            } else {
+                packet.set_src("10.0.0.77".parse().unwrap());
+                packet.set_dst_port(9999);
+            }
+        }
+        Verdict::Accept
+    });
+    // A report of MLD, behind a header of hop-by-hop options.
+    router.far_interface.join_group("ff05::1:3".parse().unwrap()).unwrap();
+    let reports = router.sent(&router.far);
+    assert!(!reports.is_empty());
+    for report in &reports {
+        let parsed = report.parse();
+        assert_eq!((parsed.src, parsed.protocol), ("fd00::77".parse().unwrap(), protocol::ICMPV6), "with the checksum that follows the address");
+    }
+    // A datagram that a raw socket makes, header and all, in its payload.
+    let raw = router.stack.raw_bind(protocol::UDP).unwrap();
+    let datagram = udp(addr("10.0.1.1:4000"), addr("10.0.1.2:53"), b"made by hand");
+    raw.try_send(Some("10.0.1.1".parse().unwrap()), "10.0.1.2".parse().unwrap(), Bytes::copy_from_slice(&datagram[20..])).unwrap();
+    let sent = router.passed_on();
+    assert_eq!((sent[0].src, sent[0].transport.clone()), ("10.0.0.77".parse().unwrap(), Transport::Udp(4000, 9999, b"made by hand".to_vec())));
+    assert_eq!(&protocols.lock().unwrap()[..], [(protocol::ICMPV6, None), (protocol::UDP, Some(53))]);
+}
+
+#[test]
+fn a_packet_a_raw_socket_makes_whole_passes_the_hooks() {
+    let mut router = Router::plain();
+    let hook = Arc::new(Recorder::default());
+    router.stack.set_hooks(vec![hook.clone()]);
+    hook.act(|point, packet| if point == "output" && packet.dst_port() == Some(9) { Verdict::Drop } else { Verdict::Accept });
+    let raw = router.stack.raw_bind(132).unwrap();
+    let whole = |dst: &str, port: u16| {
+        let mut packet = udp(addr("10.0.1.1:4000"), SocketAddr::new(dst.parse().unwrap(), port), b"whole");
+        packet[10..12].copy_from_slice(&[0, 0]);
+        Bytes::from(packet)
+    };
+    raw.try_send_packet(whole("10.0.1.2", 53)).unwrap();
+    raw.try_send_packet(whole("10.0.1.2", 9)).unwrap();
+    let sent = router.passed_on();
+    assert_eq!((sent.len(), sent[0].transport.clone()), (1, Transport::Udp(4000, 53, b"whole".to_vec())));
+    assert_eq!(router.drops(DropReason::Filtered), 1);
+    assert!(hook.take().iter().any(|seen| seen.starts_with("output 10.0.1.1>10.0.1.2 4000>9")));
+    // To the stack itself: what a raw socket of the stack gets has its header checksum.
+    let to_self = router.stack.raw_bind(protocol::UDP).unwrap();
+    raw.try_send_packet(whole("10.0.0.1", 53)).unwrap();
+    router.sleep(Duration::ZERO);
+    let looped = to_self.try_recv().unwrap();
+    assert!(ipv4::Header::parse(&looped.packet, true).is_ok(), "the checksum of the header is written");
+}
