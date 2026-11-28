@@ -13,6 +13,9 @@ pub(crate) const MIN_RTO: Duration = Duration::from_millis(200);
 pub(crate) const MAX_RTO: Duration = Duration::from_secs(120);
 /// How long a minimum counts before a later one replaces it.
 const MIN_WINDOW: Duration = Duration::from_secs(300);
+/// The least a round trip counts as: one that a clock measures as no time at all, as the
+/// packets of a stack to itself take, has taken some all the same.
+pub(crate) const SHORTEST: Duration = Duration::from_micros(1);
 
 /// What a connection knows about its round-trip time.
 #[derive(Clone, Debug)]
@@ -42,8 +45,7 @@ impl Rtt {
 
     /// Takes a measurement made at `now`.
     pub fn sample(&mut self, now: Instant, measured: Duration) {
-        // A clock of one millisecond measures a fast path as zero; a round trip takes time.
-        let measured = measured.max(Duration::from_micros(1));
+        let measured = measured.max(SHORTEST);
         self.latest = measured;
         self.samples += 1;
         match self.srtt {

@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use super::congestion::CongestionEvent;
 use super::conn::{CHALLENGE_INTERVAL, DEFAULT_MSS_V4, DEFAULT_MSS_V6, DELAYED_ACK, LINGER, MIN_MSS, QUICK_ACKS, Tcb, Timestamps};
 use super::pmtu::{self, Search, Signal};
 use super::recv::{Chunks, Taken};
@@ -167,8 +166,7 @@ fn syn_sent(context: &mut Context<'_>, conn: &mut Tcb, seg: Segment) {
             // A connection whose SYN was lost starts with a window of one packet (RFC 5681,
             // section 3.1).
             let view = conn.view((u64::from(conn.snd.cc.window()), 0));
-            conn.snd.cc.on_congestion(context.now, CongestionEvent::Timeout { repeated: false }, &view);
-            conn.snd.cc.on_recovered(context.now, false);
+            conn.snd.cc.on_handshake_repeated(context.now, &view);
         }
         established(context, conn);
         conn.ack.needed = true;

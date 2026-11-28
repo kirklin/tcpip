@@ -1121,6 +1121,13 @@ impl Congestion for Bbr {
         }
     }
 
+    /// No repair is under way, and there is no window from before it to put back: the
+    /// window starts at one packet and grows from there as in Startup, as Linux has it.
+    fn on_handshake_repeated(&mut self, now: Instant, sender: &Sender) {
+        self.begin(now, sender);
+        self.window = u64::from(sender.in_flight) + u64::from(self.mss);
+    }
+
     fn on_idle(&mut self, _now: Instant, _idle: Duration) {}
 
     fn window(&self) -> u32 {

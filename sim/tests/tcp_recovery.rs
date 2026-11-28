@@ -3,7 +3,7 @@
 //! 5682), reductions that are taken back (RFC 2883, RFC 3522), the congestion controls, and
 //! pacing.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tcpip::tcp::{Algorithm, Congestion, CongestionEvent, RateSample, Sender};
@@ -538,6 +538,22 @@ fn a_connection_whose_syn_was_lost_starts_with_one_segment() {
     script.write(&stream, &[1u8; 3000]);
     assert_eq!(peer.expect(&mut script).data.len(), 1000);
     script.expect_nothing();
+    // Whatever the algorithm.
+    for congestion in [Algorithm::Cubic, Algorithm::Bbr] {
+        let mut script = Script::new();
+        let options = TcpOptions { congestion: congestion.clone(), pacing: false, ..TcpOptions::default() };
+        let stream = script.stack.tcp_connect(None, "10.0.0.2:8080".parse().unwrap(), options).into_stream().unwrap();
+        script.collect();
+        let mut peer = Peer::new("10.0.0.2:8080", &stream.local_addr().unwrap().to_string());
+        peer.mss = Some(MSS as u16);
+        assert_eq!(peer.expect(&mut script).flags, SYN);
+        script.sleep(ms(1000));
+        peer.take(&mut script);
+        assert_eq!(stream.info().congestion_window, 1000, "{congestion:?}");
+        script.write(&stream, &[1u8; 3000]);
+        assert_eq!(peer.expect(&mut script).data.len(), 1000, "{congestion:?}");
+        script.expect_nothing();
+    }
 }
 
 #[test]
@@ -590,6 +606,62 @@ impl Congestion for Fixed {
     fn name(&self) -> &'static str {
         "fixed"
     }
+}
+
+/// A congestion control of a fixed window that notes the round trips it is told of.
+struct Noted {
+    window: u32,
+    rtts: Arc<Mutex<Vec<Duration>>>,
+}
+
+impl Congestion for Noted {
+    fn on_sent(&mut self, _now: Instant, _bytes: u32, _sender: &Sender) {}
+    fn on_ack(&mut self, _now: Instant, sample: &RateSample, _sender: &Sender) {
+        self.rtts.lock().unwrap().extend(sample.rtt);
+    }
+    fn on_congestion(&mut self, _now: Instant, _event: CongestionEvent, _sender: &Sender) {}
+    fn on_recovered(&mut self, _now: Instant, _undone: bool) {}
+    fn on_idle(&mut self, _now: Instant, _idle: Duration) {}
+
+    fn window(&self) -> u32 {
+        self.window
+    }
+
+    fn slow_start_threshold(&self) -> u32 {
+        u32::MAX
+    }
+
+    fn pacing_rate(&self) -> Option<u64> {
+        None
+    }
+
+    fn name(&self) -> &'static str {
+        "noted"
+    }
+}
+
+#[test]
+fn the_congestion_control_is_told_of_no_round_trip_that_took_no_time() {
+    let rtts = Arc::new(Mutex::new(Vec::new()));
+    let noted = rtts.clone();
+    let algorithm = Algorithm::Other(Arc::new(move |mss| Box::new(Noted { window: 10 * mss, rtts: noted.clone() })));
+    let mut flow = Flow::new(false, true, TcpOptions { congestion: algorithm, pacing: false, ..TcpOptions::default() });
+    rtts.lock().unwrap().clear();
+    // A segment that is acknowledged at the moment it was sent: the clock tells no time.
+    flow.write(1);
+    flow.sent();
+    flow.ack(1, &[]);
+    // One that went again after a timeout and is acknowledged at once: only the timestamp
+    // it echoes measures its round trip, on a clock of milliseconds.
+    flow.write(1);
+    flow.sent();
+    let limit = flow.script.now() + Duration::from_secs(1);
+    while !flow.script.next_sent_pending() {
+        flow.script.run_next(limit);
+    }
+    assert_eq!((flow.sent().len(), flow.stream.info().timeouts), (1, 1));
+    flow.ack(2, &[]);
+    assert_eq!(&rtts.lock().unwrap()[..], [Duration::from_micros(1), ms(1)]);
 }
 
 #[test]

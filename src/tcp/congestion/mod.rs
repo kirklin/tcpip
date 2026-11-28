@@ -139,6 +139,13 @@ pub trait Congestion: Send {
     /// back. That may be found out after the repair has ended, so this may be called with
     /// `undone` after it was called without.
     fn on_recovered(&mut self, now: Instant, undone: bool);
+    /// The handshake is done, after the SYN of this end went again: the connection starts
+    /// with a window of one packet (RFC 5681, section 3.1). Unless the algorithm says
+    /// otherwise, that is a timeout and a repair that ends at once.
+    fn on_handshake_repeated(&mut self, now: Instant, sender: &Sender) {
+        self.on_congestion(now, CongestionEvent::Timeout { repeated: false }, sender);
+        self.on_recovered(now, false);
+    }
     /// The connection sends again after sending nothing for `idle`, which is longer than its
     /// retransmission timeout.
     fn on_idle(&mut self, now: Instant, idle: Duration);

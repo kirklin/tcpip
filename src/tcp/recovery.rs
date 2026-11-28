@@ -10,6 +10,7 @@ use smallvec::SmallVec;
 use super::congestion::{CongestionEvent, Lost, RateSample};
 use super::conn::Tcb;
 use super::input::Segment;
+use super::rtt::SHORTEST;
 use super::send::{Dropped, Sent, Tally};
 use super::seq::{before, widen};
 use crate::buffer::Pressure;
@@ -452,11 +453,15 @@ pub(crate) fn on_ack(context: &mut Context<'_>, conn: &mut Tcb, ack: u64, seg: &
     conn.snd.rate.count(now, tally.delivered);
 
     // The round trip: of data that was sent once, to the microsecond; failing that, of the
-    // timestamp the acknowledgment echoes, to the millisecond.
+    // timestamp the acknowledgment echoes, to the millisecond. A timestamp that has not
+    // moved on says less than a millisecond: it counts as one, as Linux counts it, and
+    // never as nothing, which would have the congestion control take the path for one
+    // without delay.
     let rtt = tally.rtt.or(tally.sacked_rtt).or_else(|| {
         let elapsed = conn.timestamp(now).wrapping_sub(echo.filter(|_| advanced)?);
-        (elapsed < 1 << 31).then(|| Duration::from_millis(u64::from(elapsed)))
+        (elapsed < 1 << 31).then(|| Duration::from_millis(u64::from(elapsed.max(1))))
     });
+    let rtt = rtt.map(|rtt| rtt.max(SHORTEST));
     if let Some(rtt) = rtt {
         conn.snd.rtt.sample(now, rtt);
         conn.snd.loss.rtt_since_probe = true;

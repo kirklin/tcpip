@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use tcpip::tcp::State;
+use tcpip::tcp::{Algorithm, State};
 use tcpip::wire::tcp::Flags;
 use tcpip::{DropReason, Error, ListenOptions, Local, Received, TcpOptions, TcpStream};
 use tcpip_sim::packet::{Segment, Sent, Transport};
@@ -390,6 +390,25 @@ fn exchange(script: &mut Script, client: &TcpStream, server: &TcpStream, up: usi
     }
     assert!(got_up == sent_up && got_down == sent_down);
     (got_up, got_down)
+}
+
+#[test]
+fn every_algorithm_moves_data_between_ends_of_one_stack() {
+    for congestion in [Algorithm::Reno, Algorithm::Cubic, Algorithm::Bbr] {
+        let mut script = Script::new();
+        let options = TcpOptions { congestion: congestion.clone(), ..TcpOptions::default() };
+        let listener = script.stack.tcp_listen(Local::Port(80), ListenOptions { connection: options.clone(), ..ListenOptions::default() }).unwrap();
+        let client = script.stack.tcp_connect(None, "127.0.0.1:80".parse().unwrap(), options).into_stream().unwrap();
+        let server = now(now(listener.accept()).unwrap().accept()).unwrap();
+        let start = script.now();
+        exchange(&mut script, &client, &server, 8 << 20, 1 << 20);
+        let info = client.info();
+        // Packets that never leave the stack take no time: the round trip is the shortest
+        // there is, and the window and the rate are not held at nothing for it.
+        assert!(script.now().since(start) < Duration::from_secs(1), "{congestion:?}: {info:?}");
+        assert!(info.min_rtt.is_some_and(|rtt| rtt > Duration::ZERO), "{congestion:?}: {info:?}");
+        assert!(info.congestion_window >= 2 * info.mss, "{congestion:?}: {info:?}");
+    }
 }
 
 #[test]
