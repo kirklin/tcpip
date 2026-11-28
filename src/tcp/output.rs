@@ -15,6 +15,7 @@ use super::pmtu::{self, BASE_MSS, Search};
 use super::recovery::{self, Phase, Wait};
 use super::rtt::MAX_RTO;
 use super::seq::narrow;
+use super::shard::ConnId;
 use super::{State, Tuple, fastopen};
 use crate::error::Error;
 use crate::ip::{self, Context, Egress, Path};
@@ -343,7 +344,9 @@ fn transmit(context: &mut Context<'_>, conn: &mut Tcb, path: &Path, mut load: Lo
         let kind = if tuple.remote.is_ipv4() { GsoKind::Tcp4 { ecn: slowed } } else { GsoKind::Tcp6 { ecn: slowed } };
         egress.gso = Some(Gso { kind, segment_size: conn.snd.mss as u16, header_len: 0 });
     }
-    egress.owner = Some(Owner::Connection { flow: conn.flow.clone(), shard: conn.shard, id: conn.id });
+    // A connection that has no place in a shard, such as the one that answers a SYN with a
+    // cookie and is gone with that, holds nothing back: the output queue does.
+    egress.owner = (conn.id != ConnId::NONE).then(|| Owner::Connection { flow: conn.flow.clone(), shard: conn.shard, id: conn.id });
     let _ = emit(context, path, &tuple, head, body, egress);
 
     let seq_len = load.len + u64::from(load.syn) + u64::from(load.fin);

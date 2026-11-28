@@ -324,7 +324,10 @@ fn open(context: &mut Context<'_>, shard: &mut Shard, index: usize, segment: Seg
     let answers = flags.contains(Flags::ACK) && !flags.contains(Flags::SYN);
     let listener = if opens || answers { context.inner.listeners.find(segment.tuple.local) } else { None };
     let known = listener.filter(|listener| opens || (listener.options.handshake == Handshake::Immediate && listener.takes_cookies(context.now)));
-    let size = known.as_ref().filter(|_| answers).and_then(|_| {
+    // An acknowledgment that answers a cookie echoes the timestamp the cookie went out with.
+    let clock = (context.now.as_millis() as u32).wrapping_add(timestamp_offset(&context.inner.keys, &segment.tuple));
+    let echoed = segment.options.timestamp.is_none_or(|(_, echo)| cookie::echoed(clock, echo));
+    let size = known.as_ref().filter(|_| answers && echoed).and_then(|_| {
         cookie::check(&context.inner.keys, &segment.tuple, segment.seq.wrapping_sub(1), segment.ack.wrapping_sub(1), context.now)
     });
     let Some(listener) = known.filter(|_| opens || size.is_some()) else {

@@ -311,6 +311,65 @@ fn a_cookie_without_a_timestamp_remembers_the_segment_size_alone() {
 }
 
 #[test]
+fn a_cookie_tells_no_larger_segments_than_the_peer_named() {
+    let (mut script, listener) = full();
+    let mut peer = Peer::v4(80);
+    peer.mss = Some(100);
+    peer.send(&mut script, SYN, b"");
+    peer.expect(&mut script);
+    peer.send(&mut script, ACK, b"");
+    let stream = now(listener.try_accept().unwrap().accept()).unwrap();
+    assert_eq!(stream.info().mss, 48);
+    script.write(&stream, &[7u8; 300]);
+    while script.next_sent_pending() {
+        assert!(peer.expect(&mut script).data.len() <= 100);
+    }
+}
+
+#[test]
+fn an_echo_that_no_cookie_went_out_with_is_refused() {
+    let (mut script, listener) = full();
+    let mut peer = Peer::v4(80);
+    peer.timestamps = true;
+    peer.wscale = Some(5);
+    peer.send(&mut script, SYN, b"");
+    let answer = peer.expect(&mut script);
+    let (sent, _) = answer.options.timestamp.unwrap();
+    // The right cookie, with an echo of a timestamp that this end never sent: one from far
+    // back, and one from what is yet to come.
+    for echo in [sent.wrapping_sub(1 << 30), sent.wrapping_add(10_000)] {
+        let mut forged = peer.segment(&script, ACK, b"");
+        forged.options.timestamp = Some((peer.timestamp(&script), echo));
+        script.inject(&forged.build());
+        assert_eq!(peer.expect(&mut script).flags, RST);
+    }
+    assert_eq!((script.stack.connection_count(), script.stack.stats().tcp().cookies_accepted), (2, 0));
+    // The echo of the timestamp the cookie went out with brings the connection.
+    peer.send(&mut script, ACK, b"");
+    let incoming = listener.try_accept().unwrap();
+    assert_eq!(incoming.window_scale(), Some(5));
+}
+
+#[test]
+fn answers_to_syns_wait_in_the_output_queue_no_further_than_its_limit() {
+    let (mut script, _listener) = full();
+    script.collect();
+    while script.next_sent().is_some() {}
+    // A flood of SYNs while the device takes nothing: every one is answered with a cookie,
+    // as far as the output queue has room.
+    let syns: Vec<Vec<u8>> = (0..5000u32)
+        .map(|index| {
+            let peer = Peer::new(&format!("10.0.1.{}:{}", 1 + index % 250, 1024 + index), "10.0.0.1:80");
+            peer.segment(&script, SYN, b"").build()
+        })
+        .collect();
+    script.port.input(script.now(), syns.iter().map(|syn| tcpip::Received::borrowed(syn)));
+    let stats = script.stack.stats();
+    assert_eq!((stats.tcp().cookies_sent, script.port.waiting()), (5000, 4096));
+    assert_eq!(stats.dropped(DropReason::QueueFull), 5000 - 4096);
+}
+
+#[test]
 fn an_acknowledgment_that_brings_no_cookie_of_the_listener_is_refused() {
     let (mut script, listener) = full();
     let mut peer = Peer::v4(80);

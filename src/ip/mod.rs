@@ -885,8 +885,9 @@ fn enqueue(context: &mut Context<'_>, path: &Path, port: usize, counted: bool, s
 pub(crate) fn push(context: &mut Context<'_>, iface: &Iface, port: usize, counted: bool, mut packet: Queued) {
     let port = &iface.state.ports[port % iface.state.ports.len()];
     let lane = crate::port::lane(&packet.head[iface.link_len()..], &packet.body);
-    // What nobody holds back at its source is held back here.
-    if !counted && packet.owner.is_none() && port.len() >= QUEUE_LIMIT {
+    // What nobody holds back at its source is held back here: the packets that the stack
+    // answers with, whether their memory is counted by whoever sends them or not.
+    if packet.owner.is_none() && port.len() >= QUEUE_LIMIT {
         return context.dropped(DropReason::QueueFull);
     }
     let len = packet.len();

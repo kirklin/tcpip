@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use super::Tuple;
-use super::conn::tuple_bytes;
+use super::conn::{MIN_MSS, tuple_bytes};
 use crate::random::Keys;
 use crate::time::Instant;
 
@@ -20,8 +20,9 @@ const KEY_LIFE: Duration = Duration::from_secs(64);
 pub(crate) const VALID: Duration = Duration::from_secs(128);
 
 /// The segment sizes a cookie can tell of. A peer that named a size between two of them is
-/// sent segments of the smaller one.
-const SIZES: [u16; 8] = [216, 536, 1220, 1300, 1380, 1420, 1440, 1460];
+/// sent segments of the smaller one; the smallest is the least a connection sends with, so
+/// that no peer is sent more than it named.
+const SIZES: [u16; 8] = [MIN_MSS as u16, 216, 536, 1220, 1300, 1380, 1440, 1460];
 
 /// The bits of a timestamp that carry what the SYN offered.
 const OFFER_BITS: u32 = 0x3f;
@@ -70,6 +71,14 @@ pub(crate) fn stamp(timestamp: u32, offer: Offer) -> u32 {
     if bits > timestamp & OFFER_BITS { stamped.wrapping_sub(OFFER_BITS + 1) } else { stamped }
 }
 
+/// Whether `echo` can be the timestamp of an answer to a SYN whose cookie is still good, by
+/// the clock `clock` that this end stamps the segments between the two ends with: it is
+/// neither later than the clock nor older than a cookie lives. Only such an echo tells what
+/// the SYN offered, and how long a round trip took.
+pub(crate) fn echoed(clock: u32, echo: u32) -> bool {
+    u64::from(clock.wrapping_sub(echo)) <= (2 * KEY_LIFE).as_millis() as u64 + u64::from(OFFER_BITS)
+}
+
 /// What the SYN offered, from the timestamp that its peer echoes.
 pub(crate) fn offer(echo: u32) -> Offer {
     let shift = (echo & 0xf) as u8;
@@ -88,7 +97,7 @@ mod tests {
     fn a_cookie_tells_the_segment_size_to_whoever_has_the_key() {
         let keys = Keys::new([3; 32]);
         let now = Instant::from_secs(1000);
-        for (named, told) in [(1460, 1460), (1459, 1440), (9000, 1460), (1400, 1380), (536, 536), (100, 216), (1220, 1220)] {
+        for (named, told) in [(1460, 1460), (1459, 1440), (9000, 1460), (1420, 1380), (1400, 1380), (536, 536), (216, 216), (215, 48), (100, 48), (10, 48), (1220, 1220)] {
             let cookie = make(&keys, &tuple(4000), 77, named, now);
             assert_eq!(check(&keys, &tuple(4000), 77, cookie, now), Some(told));
             // Not for another connection, another sequence number, or another stack.
@@ -125,7 +134,19 @@ mod tests {
                 let stamped = stamp(clock, offered);
                 assert_eq!(offer(stamped), offered);
                 assert!(clock.wrapping_sub(stamped) < 64, "{stamped:#x} is the latest one before {clock:#x}");
+                assert!(echoed(clock, stamped) && echoed(clock.wrapping_add(128_000), stamped));
             }
         }
+    }
+
+    #[test]
+    fn an_echo_that_no_cookie_can_have_brought_is_told_apart() {
+        let clock = 0x8000_1000u32;
+        let stamped = stamp(clock, Offer { window_scale: Some(7), sack: true, ecn: false });
+        // Later than the clock, or older than any cookie that is still good.
+        assert!(!echoed(clock, clock.wrapping_add(1)));
+        assert!(!echoed(clock.wrapping_add(128_064), stamped));
+        assert!(!echoed(clock, 0));
+        assert!(echoed(clock.wrapping_add(127_000), stamped));
     }
 }
