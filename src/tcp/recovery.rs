@@ -417,10 +417,12 @@ pub(crate) fn on_ack(context: &mut Context<'_>, conn: &mut Tcb, ack: u64, seg: &
         }
     }
 
-    // An acknowledgment that acknowledges nothing new while data is outstanding (RFC 5681,
-    // section 2). A peer that reports nothing else tells of data beyond a gap this way: each
-    // one stands for a packet that has left the network.
-    let duplicate = ack == prior_una && seg.len == 0 && !window_changed && outstanding > 0 && !seg.flags.intersects(Flags::SYN | Flags::FIN);
+    // An acknowledgment that says nothing new: no data, no other window, nothing more
+    // acknowledged. While data is outstanding it is a duplicate (RFC 5681, section 2): a
+    // peer that reports nothing else tells of data beyond a gap this way, and each one
+    // stands for a packet that has left the network.
+    let says_nothing = ack == prior_una && seg.len == 0 && !window_changed && !seg.flags.intersects(Flags::SYN | Flags::FIN);
+    let duplicate = says_nothing && outstanding > 0;
     let packets = seg.packets.max(1);
     let (una, nxt) = (conn.snd.una, conn.snd.nxt);
     if conn.sack {
@@ -495,8 +497,10 @@ pub(crate) fn on_ack(context: &mut Context<'_>, conn: &mut Tcb, ack: u64, seg: &
     }
     if let Some((left, right)) = reports.duplicate {
         conn.counted.duplicates_reported += 1;
+        // A duplicate of what was sent again since the reduction, whether this very
+        // acknowledgment or an earlier one acknowledges it, as Linux counts it.
         if let (Some(marker), Some(again)) = (loss.undo, loss.undo_retrans)
-            && right <= prior_una
+            && right <= ack
             && right > marker
         {
             loss.undo_retrans = Some(again.saturating_sub(right - left));
@@ -515,7 +519,9 @@ pub(crate) fn on_ack(context: &mut Context<'_>, conn: &mut Tcb, ack: u64, seg: &
             // The probe filled a hole that nothing else told of.
             loss.probe_end = None;
             probe_repaired = true;
-        } else if duplicate && seg.options.sack_blocks().is_empty() {
+        } else if says_nothing && seg.options.sack_blocks().is_empty() {
+            // The answer to the copy, from a peer that reports no duplicates: both copies
+            // arrived, though nothing may be outstanding any more, as Linux takes it.
             loss.probe_end = None;
         }
     }

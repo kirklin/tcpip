@@ -310,7 +310,50 @@ fn a_probe_that_arrives_twice_reduces_nothing() {
     assert!(info.congestion_window >= 10_000);
 }
 
+#[test]
+fn a_probe_that_a_peer_without_duplicate_reports_got_twice_reduces_nothing() {
+    let mut flow = Flow::new(true, false, reno());
+    flow.write(3);
+    flow.sent();
+    flow.at(100);
+    flow.ack(2, &[]);
+    assert_eq!(flow.sent_until(400), [(400, 2)]);
+    // The acknowledgment of the third segment was only late; the copy is answered by an
+    // acknowledgment that says nothing new, with nothing outstanding any more.
+    flow.at(510);
+    flow.ack(3, &[]);
+    flow.at(600);
+    flow.ack(3, &[]);
+    flow.write(1);
+    flow.sent();
+    flow.at(700);
+    flow.ack(4, &[]);
+    let info = flow.stream.info();
+    assert_eq!(info.slow_start_threshold, u32::MAX, "{info:?}");
+    assert!(info.congestion_window >= 10_000);
+}
+
 // Reductions that turn out to have been needless.
+
+#[test]
+fn a_duplicate_report_that_comes_with_the_acknowledgment_of_what_went_again_undoes_the_repair() {
+    let mut flow = Flow::new(true, false, reno());
+    flow.write(10);
+    flow.sent();
+    flow.at(100);
+    for right in 2..=4 {
+        flow.ack(0, &[(1, right)]);
+    }
+    assert_eq!(flow.sent_numbers(), [0]);
+    assert_eq!(flow.stream.info().slow_start_threshold, 5000);
+    // The first segment was only late: one acknowledgment says that it arrived, and that
+    // its copy arrived after it.
+    flow.at(105);
+    flow.ack(4, &[(0, 1)]);
+    let info = flow.stream.info();
+    assert_eq!((info.spurious_recoveries, info.duplicates_reported, info.slow_start_threshold), (1, 1, u32::MAX));
+    assert!(info.congestion_window >= 10_000, "{info:?}");
+}
 
 #[test]
 fn a_repair_that_a_duplicate_report_shows_to_have_been_needless_is_undone() {
