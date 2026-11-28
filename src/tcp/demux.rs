@@ -96,9 +96,12 @@ impl<'a> Batch<'a> {
     /// Takes the TCP segment of a packet for the stack.
     pub fn push(&mut self, context: &mut Context<'_>, packet: &Packet<'a>) {
         // TCP is between two hosts: a segment that went to many is nobody's (RFC 9293, section
-        // 3.10.7).
+        // 3.10.7), and so is one from no address.
         if !matches!(packet.local, Local::Unicast | Local::Any) || packet.src.is_multicast() {
             return context.dropped(DropReason::NotLocal);
+        }
+        if packet.src.is_unspecified() {
+            return context.dropped(DropReason::IpSource);
         }
         let bytes = packet.payload();
         let Ok(header) = tcp::Header::parse(bytes) else {

@@ -299,6 +299,11 @@ fn checksum_ok(packet: &Packet<'_>, header: &[u8], len: usize, sum: Sum) -> bool
 
 /// Takes a UDP datagram that arrived for the stack.
 pub(crate) fn input(context: &mut Context<'_>, packet: &Packet<'_>) {
+    // A host without an address yet asks for one from no address over IPv4 (RFC 2131); over
+    // IPv6 no datagram comes from there (RFC 4291, section 2.5.2).
+    if packet.src.is_ipv6() && packet.src.is_unspecified() {
+        return context.dropped(DropReason::IpSource);
+    }
     let transport = packet.payload();
     let header = match udp::Header::parse(transport) {
         Ok(header) => header,

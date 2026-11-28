@@ -175,6 +175,51 @@ fn a_packet_that_is_too_large_for_the_way_out_is_cut_or_its_sender_told() {
 }
 
 #[test]
+fn a_packet_whose_checksum_is_left_to_be_finished_is_cut_with_it_finished() {
+    let router = Router::new(Interface::ip(), Interface::ip().mtu(1300));
+    let data: Vec<u8> = (0..1400u32).map(|index| index as u8).collect();
+    // A datagram that may be cut, as a device hands it over: the sum of the pseudo header
+    // where the checksum goes.
+    let mut whole = udp(addr("10.0.0.2:4000"), addr("10.0.1.2:53"), &data);
+    let expected = whole.clone();
+    let pseudo = Ip::new("10.0.0.2".parse().unwrap(), "10.0.1.2".parse().unwrap(), protocol::UDP).pseudo(whole.len() - 20).fold();
+    whole[26..28].copy_from_slice(&pseudo.to_be_bytes());
+    router.near.input(router.now, [Received { checksum: Checksum::Partial { start: 20, offset: 6 }, ..Received::borrowed(&whole) }]);
+    assert!(router.answered().is_empty(), "the sender asked for nothing like that");
+    let fragments = router.sent(&router.far);
+    assert_eq!(fragments.iter().map(|sent| (sent.bytes.len(), sent.partial)).collect::<Vec<_>>(), [(1300, false), (148, false)]);
+    let payload: Vec<u8> = fragments.iter().flat_map(|sent| sent.bytes[20..].to_vec()).collect();
+    assert_eq!(payload[..], expected[20..], "the checksum is right");
+    assert_eq!(router.drops(DropReason::TooBig), 0);
+}
+
+#[test]
+fn what_goes_to_no_address_is_not_passed_on() {
+    let router = Router::plain();
+    router.arrive(&udp(addr("10.0.0.2:4000"), addr("0.0.0.0:53"), b"to nowhere"));
+    router.arrive(&udp(addr("[fd00::2]:4000"), addr("[::]:53"), b"to nowhere"));
+    assert!(router.passed_on().is_empty());
+    assert_eq!(router.drops(DropReason::NotLocal), 2);
+}
+
+#[test]
+fn no_error_is_sent_about_a_fragment_that_is_not_the_first() {
+    let router = Router::plain();
+    // A later fragment of a datagram, with no hops left.
+    let mut ip = Ip::new("10.0.0.2".parse().unwrap(), "10.0.1.2".parse().unwrap(), protocol::UDP);
+    ip.hop_limit = 1;
+    ip.fragment_offset = 1480;
+    router.arrive(&ip.build(&[0x0b, 0, 0, 0, 0, 0, 0, 0]));
+    assert_eq!(router.drops(DropReason::HopLimit), 1);
+    assert!(router.answered().is_empty());
+    // The first one is answered.
+    ip.fragment_offset = 0;
+    ip.more_fragments = true;
+    router.arrive(&ip.build(&[0; 16]));
+    assert_eq!(router.answered().len(), 1);
+}
+
+#[test]
 fn a_segment_is_passed_on_whole_where_the_device_takes_it_and_in_packets_where_not() {
     let offload = Offload { tcp_segments: true, udp_segments: true, checksum: true };
     for takes in [true, false] {

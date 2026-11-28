@@ -213,10 +213,13 @@ pub(super) fn forward(context: &mut Context<'_>, arrival: Arrival<'_>, data: &[u
         let header = ipv4::Header::parse(data, false).expect("the header was read before");
         (header.src.into(), header.dst.into(), header.tos, header.ttl)
     };
-    // What is meant for one link stays on it, and so does what could not be answered.
+    // What is meant for one link stays on it, and so does what could not be answered or goes
+    // to no address at all (RFC 1812, section 5.3.7; RFC 4291, section 2.5.2).
     let stays = match (src, dst) {
-        (IpAddr::V4(src), IpAddr::V4(dst)) => dst.is_broadcast() || dst.is_multicast() || dst.is_link_local() || dst.is_loopback() || src.is_link_local() || src.is_unspecified(),
-        (IpAddr::V6(src), IpAddr::V6(dst)) => dst.is_multicast() || dst.is_loopback() || is_link_local_v6(dst) || is_link_local_v6(src) || src.is_unspecified(),
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            dst.is_broadcast() || dst.is_multicast() || dst.is_link_local() || dst.is_loopback() || dst.is_unspecified() || src.is_link_local() || src.is_unspecified()
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst)) => dst.is_multicast() || dst.is_loopback() || dst.is_unspecified() || is_link_local_v6(dst) || is_link_local_v6(src) || src.is_unspecified(),
         _ => true,
     };
     if stays {
@@ -270,8 +273,17 @@ pub(super) fn forward(context: &mut Context<'_>, arrival: Arrival<'_>, data: &[u
         None if data.len() > mtu => {
             // An IPv4 packet that may be cut is cut; the sender of any other is told what
             // the way out takes.
-            if !v6 && data[6] & 0x40 == 0 && !matches!(arrival.checksum, Checksum::Partial { .. }) {
-                return pass_in_fragments(context, &path, arrival.port, sender, data, mtu, hop);
+            if !v6 && data[6] & 0x40 == 0 {
+                let Checksum::Partial { start, offset } = arrival.checksum else {
+                    return pass_in_fragments(context, &path, arrival.port, sender, data, mtu, hop);
+                };
+                // The checksum covers the whole payload: it is finished before the payload
+                // is cut.
+                let mut whole = data.to_vec();
+                let (from, at) = (usize::from(start), usize::from(start) + usize::from(offset));
+                let sum = Sum::ZERO.bytes(&whole[from..]).checksum();
+                whole[at..at + 2].copy_from_slice(&sum.to_be_bytes());
+                return pass_in_fragments(context, &path, arrival.port, sender, &whole, mtu, hop);
             }
             context.dropped(DropReason::TooBig);
             icmp::error(context, &packet, Problem::TooBig(mtu as u32))

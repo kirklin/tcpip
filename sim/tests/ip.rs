@@ -467,6 +467,50 @@ impl Woken {
 }
 
 #[test]
+fn what_comes_from_no_address_is_answered_by_nobody() {
+    let mut script = Script::with(Interface::ip().any_address(true));
+    // An echo request: there is nobody to answer.
+    script.inject(&echo_request("0.0.0.0".parse().unwrap(), Script::local_v4(), 1, 1, b"hello"));
+    script.inject(&echo_request("::".parse().unwrap(), Script::local_v6(), 1, 1, b"hello"));
+    script.expect_nothing();
+    // A SYN, and a datagram over IPv6: no connection, no socket and no error.
+    let _listener = script.stack.tcp_listen(tcpip::Local::Port(80), tcpip::ListenOptions::default()).unwrap();
+    let mut syn = tcpip_sim::packet::Tcp::new("[::]:4000".parse().unwrap(), "[fd00::1]:80".parse().unwrap());
+    syn.flags = tcpip::wire::tcp::Flags::SYN;
+    script.inject(&syn.build());
+    let socket = script.stack.udp_bind(tcpip::Local::Port(53), tcpip::UdpOptions::default()).unwrap();
+    script.inject(&udp("[::]:4000".parse().unwrap(), "[fd00::1]:53".parse().unwrap(), b"from nowhere"));
+    script.expect_nothing();
+    assert_eq!((drops(&script, DropReason::IpSource), script.stack.connection_count()), (4, 0));
+    assert_eq!(socket.try_recv().err(), Some(Error::WouldBlock));
+    // A host that has no address yet asks for one over IPv4 from none.
+    let dhcp = script.stack.udp_bind(tcpip::Local::Port(67), tcpip::UdpOptions::default()).unwrap();
+    script.inject(&udp("0.0.0.0:68".parse().unwrap(), "10.0.0.1:67".parse().unwrap(), b"discover"));
+    assert_eq!(&dhcp.try_recv().unwrap().payload[..], b"discover");
+}
+
+#[test]
+fn a_router_that_says_a_fragment_was_too_big_is_heard() {
+    let mut script = Script::new();
+    let socket = script.stack.udp_bind(tcpip::Local::Port(5000), tcpip::UdpOptions::default()).unwrap();
+    let peer = "[2001:db8::7]:9".parse().unwrap();
+    socket.try_send(&[tcpip::Datagram::to(peer, Bytes::from(vec![1u8; 3000]))]).unwrap();
+    script.collect();
+    let (_, first) = script.next_sent().unwrap();
+    while script.next_sent().is_some() {}
+    assert_eq!(first.bytes[6], protocol::FRAGMENT, "the datagram went in fragments");
+    // A router on the way takes no more than 1280 bytes, and quotes the first fragment.
+    let error = build_icmpv6(&Ip::new("fd00::9".parse().unwrap(), Script::local_v6(), protocol::ICMPV6), icmpv6::Message::PacketTooBig { mtu: 1280 }, &first.bytes[..1232]);
+    script.inject(&error);
+    assert_eq!(drops(&script, DropReason::IcmpUnmatched), 0);
+    socket.try_send(&[tcpip::Datagram::to(peer, Bytes::from(vec![1u8; 3000]))]).unwrap();
+    script.collect();
+    while let Some((_, sent)) = script.next_sent() {
+        assert!(sent.bytes.len() <= 1280, "{}", sent.bytes.len());
+    }
+}
+
+#[test]
 fn a_fragment_the_stack_sends_itself_wakes_whoever_sleeps_until_the_next_timer() {
     let script = Script::new();
     let socket = script.stack.raw_bind(132).unwrap();

@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 use xtun_wire::Checksum;
 use xtun_wire::checksum::Sum;
 
-use super::{Context, Egress, Local, Packet, route, send};
+use super::{Context, Egress, Local, Packet, hook, route, send};
 use crate::error::{Error, Result};
 use crate::link::neighbor::Sender;
 use crate::port::Owner;
@@ -106,14 +106,21 @@ fn answerable(packet: &Packet<'_>) -> bool {
     }
 }
 
-/// Whether a packet is itself an ICMP error, which no error is sent about.
+/// Whether a packet is itself an ICMP error, which no error is sent about. A fragment that
+/// is not the first carries no ICMP header to tell.
 fn is_error(packet: &Packet<'_>) -> bool {
     let payload = packet.payload();
     match (packet.protocol, packet.dst) {
+        _ if !first_fragment(packet) => false,
         (protocol::ICMP, IpAddr::V4(_)) => icmpv4::Message::parse(payload, false).is_ok_and(|message| message.is_error()),
         (protocol::ICMPV6, IpAddr::V6(_)) => icmpv6::Message::parse(payload).is_ok_and(|message| message.is_error()),
         _ => false,
     }
+}
+
+/// Whether a packet is whole, or the first of its fragments.
+fn first_fragment(packet: &Packet<'_>) -> bool {
+    hook::layout(packet.data).is_none_or(|(_, _, first)| first)
 }
 
 /// Tells the sender of `packet` what is wrong with it, unless the rules for errors forbid it
@@ -132,7 +139,9 @@ pub(crate) fn answers(packet: &Packet<'_>, problem: Problem) -> bool {
     // what makes path MTU discovery and option processing work for groups.
     let to_many = matches!(packet.local, Local::Broadcast | Local::Multicast) || packet.dst.is_multicast();
     let excepted = packet.dst.is_ipv6() && matches!(problem, Problem::TooBig(_) | Problem::Parameter { code: ipv6::PROBLEM_OPTION, .. });
-    !(to_many && !excepted) && answerable(packet) && !is_error(packet)
+    // Nor is a fragment of IPv4 that is not the first (RFC 1122, section 3.2.2).
+    let later_fragment = packet.dst.is_ipv4() && !first_fragment(packet);
+    !(to_many && !excepted) && !later_fragment && answerable(packet) && !is_error(packet)
 }
 
 /// Tells `src` of `problem` with a packet it sent to `dst`, which arrived on the port `port`
@@ -274,6 +283,10 @@ fn checksum_ok(packet: &Packet<'_>, sum: impl FnOnce() -> bool) -> bool {
 
 /// The answer to an echo request: the same data back to where it came from.
 fn echo_reply(context: &mut Context<'_>, packet: &Packet<'_>, id: u16, seq: u16) {
+    // A request from no address, or from many, has nobody to be answered.
+    if !answerable(packet) {
+        return context.dropped(DropReason::IpSource);
+    }
     let data = &packet.payload()[8..];
     let src = match packet.local {
         Local::Unicast => Some(packet.dst),
@@ -358,22 +371,40 @@ pub(crate) fn send_echo(context: &mut Context<'_>, echo: Echo) -> Result<()> {
     send(context, &path, egress)
 }
 
-/// The packet an error quotes, as far as it tells whose it was: its protocol, where it came
-/// from and where it went, what follows its IP header, and how long it was.
-fn quoted(quote: &[u8]) -> Option<(u8, IpAddr, IpAddr, &[u8], usize)> {
-    let length = |at: usize| usize::from(u16::from_be_bytes([quote[at], quote[at + 1]]));
+/// Where the packet that an error quotes came from and where it went.
+fn ends(quote: &[u8]) -> Option<(IpAddr, IpAddr)> {
     match quote.first()? >> 4 {
-        4 => {
-            let header = usize::from(quote[0] & 0x0f) * 4;
-            if header < ipv4::HEADER_LEN || quote.len() < header {
-                return None;
-            }
+        4 if quote.len() >= ipv4::HEADER_LEN => {
             let address = |at: usize| IpAddr::from(<[u8; 4]>::try_from(&quote[at..at + 4]).expect("four bytes"));
-            Some((quote[9], address(12), address(16), &quote[header..], length(2)))
+            Some((address(12), address(16)))
         }
         6 if quote.len() >= ipv6::HEADER_LEN => {
             let address = |at: usize| IpAddr::from(<[u8; 16]>::try_from(&quote[at..at + 16]).expect("sixteen bytes"));
-            Some((quote[6], address(8), address(24), &quote[ipv6::HEADER_LEN..], ipv6::HEADER_LEN + length(4)))
+            Some((address(8), address(24)))
+        }
+        _ => None,
+    }
+}
+
+/// The packet an error quotes, as far as it tells whose it was: its protocol, where it came
+/// from and where it went, what follows its IP header and extension headers, and how long it
+/// was. A fragment that is not the first has no transport header to tell its sender by.
+fn quoted(quote: &[u8]) -> Option<(u8, IpAddr, IpAddr, &[u8], usize)> {
+    let (src, dst) = ends(quote)?;
+    let length = |at: usize| usize::from(u16::from_be_bytes([quote[at], quote[at + 1]]));
+    match (src, dst) {
+        (IpAddr::V4(_), _) => {
+            let header = usize::from(quote[0] & 0x0f) * 4;
+            if header < ipv4::HEADER_LEN || quote.len() < header || u16::from_be_bytes([quote[6], quote[7]]) & 0x1fff != 0 {
+                return None;
+            }
+            Some((quote[9], src, dst, &quote[header..], length(2)))
+        }
+        (IpAddr::V6(v6_src), IpAddr::V6(v6_dst)) => {
+            // The extension headers, as far as the quote holds them.
+            let held = ipv6::Header::new(v6_src, v6_dst, quote[6], quote.len() - ipv6::HEADER_LEN);
+            let upper = ipv6::walk(quote, &held).ok().filter(|upper| upper.fragment.is_none_or(|fragment| fragment.offset == 0))?;
+            Some((upper.protocol, src, dst, &quote[upper.offset..], ipv6::HEADER_LEN + length(4)))
         }
         _ => None,
     }
@@ -396,7 +427,7 @@ fn to_transport(context: &mut Context<'_>, error: &Packet<'_>, quote: &[u8], sig
 /// itself is reported to the connection or socket that sent it; one that was passed on for
 /// another host, to that host if it may be told, through the port `port`.
 pub(crate) fn undeliverable(context: &mut Context<'_>, port: usize, quote: &[u8], sender: Sender) {
-    let Some((_, src, dst, _, _)) = quoted(quote) else { return };
+    let Some((src, dst)) = ends(quote) else { return };
     match sender {
         Sender::Stack => {
             signalled(context, (src, 64), quote, Signal::Soft(Error::HostUnreachable));
