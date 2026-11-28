@@ -3,7 +3,7 @@ members = ["sim"]
 
 [package]
 name = "tcpip"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "TCP, UDP and ICMP over IPv4 and IPv6 in user space: IP packets on one side, connections and datagrams on the other, with segments of up to 64 KiB taken and handed over whole"
