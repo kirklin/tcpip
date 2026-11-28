@@ -296,16 +296,20 @@ impl Tally {
             }
         }
         self.fack = self.fack.max(record.end);
+        // The report of a stretch that was sent again may be for an earlier copy: when the
+        // timestamp it echoes is from before the last one was sent, or when it came sooner
+        // than any round trip has taken. It tells then neither when the last copy arrived
+        // nor what the connection had counted when that one went out.
+        let stamped = |offset: u32| (record.last_sent.as_millis() as u32).wrapping_add(offset);
+        let earlier = again && (self.echo.is_some_and(|(echo, offset)| before(echo, stamped(offset))) || self.min_rtt.is_some_and(|min| took < min));
+        if earlier {
+            return;
+        }
         let sent = record.sent();
         if self.newest.is_none_or(|(other, ..)| sent > other) {
             self.newest = Some((sent, record.stamp, again));
         }
-        // The report of a stretch that was sent again may be for an earlier copy: when the
-        // timestamp it echoes is from before the last one was sent, or when it came sooner
-        // than any round trip has taken.
-        let stamped = |offset: u32| (record.last_sent.as_millis() as u32).wrapping_add(offset);
-        let earlier = again && (self.echo.is_some_and(|(echo, offset)| before(echo, stamped(offset))) || self.min_rtt.is_some_and(|min| took < min));
-        if !earlier && self.rack.is_none_or(|(other, _)| sent > other) {
+        if self.rack.is_none_or(|(other, _)| sent > other) {
             self.rack = Some((sent, took));
         }
     }
@@ -787,17 +791,19 @@ mod tests {
         records.resent(1, 1001, ms(12), Stamp::default());
         let mut third = Tally::new(ms(13), None, Some(Duration::from_millis(5)), second.fack);
         records.acknowledge(3001, &mut third);
-        assert_eq!((third.rack, third.reordering, third.delivered), (None, None, 1000));
+        // It says nothing of when the copy arrived, nor of what was counted when it went.
+        assert_eq!((third.rack, third.newest, third.reordering, third.delivered), (None, None, None, 1000));
         // The timestamp an acknowledgment echoes tells the same.
         records.sent(3001, 4001, ms(20), Stamp::default());
         records.resent(3001, 4001, ms(30), Stamp::default());
         let offset = 77u32;
         let mut early = Tally::new(ms(40), Some((25 + offset, offset)), None, 3001);
         records.acknowledge(3501, &mut early);
-        assert_eq!(early.rack, None);
+        assert_eq!((early.rack, early.newest), (None, None));
         let mut late = Tally::new(ms(41), Some((30 + offset, offset)), None, 3001);
         records.acknowledge(4001, &mut late);
         assert_eq!(late.rack, Some(((ms(30), 6, 4001), Duration::from_millis(11))));
+        assert_eq!(late.newest, Some(((ms(30), 6, 4001), Stamp::default(), true)));
     }
 
     #[test]
