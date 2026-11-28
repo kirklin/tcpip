@@ -70,6 +70,28 @@ fn shld_8_a_peer_that_asks_for_congestion_notification_gets_it() {
 }
 
 #[test]
+fn two_ends_that_open_at_once_agree_on_what_both_asked_for() {
+    let mut script = Script::new();
+    let options = TcpOptions { ecn: Ecn::On, ..reno() };
+    let stream = script.stack.tcp_connect(Some("10.0.0.1:5000".parse().unwrap()), "10.0.0.2:6000".parse().unwrap(), options).into_stream().unwrap();
+    script.collect();
+    let mut peer = Peer::new("10.0.0.2:6000", "10.0.0.1:5000");
+    peer.wscale = Some(7);
+    peer.window = 1000;
+    assert_eq!(peer.expect(&mut script).flags, SYN | ECE | CWR);
+    // The peer's SYN crosses the stack's, and asks for congestion notification too.
+    peer.send(&mut script, SYN | ECE | CWR, b"");
+    assert_eq!(peer.expect(&mut script).flags, SYN | ACK | ECE, "the answer agrees");
+    // The peer's answer to the stack's SYN: the window of a SYN is not scaled.
+    peer.seq = 1000;
+    peer.send(&mut script, SYN | ACK, b"");
+    let info = stream.info();
+    assert_eq!((info.state, info.peer_window), (tcpip::tcp::State::Established, 1000));
+    script.write(&stream, &[1u8; 500]);
+    assert_eq!(next(&mut script, &mut peer).0, CAPABLE);
+}
+
+#[test]
 fn congestion_notification_takes_both_ends() {
     // A peer that does not ask.
     let (mut script, mut peer, stream, answer) = accept(Flags::NONE, reno());

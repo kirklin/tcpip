@@ -150,8 +150,10 @@ fn syn_sent(context: &mut Context<'_>, conn: &mut Tcb, seg: Segment) {
     conn.rcv.irs = seg.seq;
     negotiate(context, conn, &seg.options);
     // The peer agrees to congestion notification with one of the two flags that asked for
-    // it (RFC 3168, section 6.1.1).
-    conn.ecn = conn.ecn_request && flags.contains(Flags::ECE) && !flags.contains(Flags::CWR);
+    // it (RFC 3168, section 6.1.1). A peer that opens at the same time asks for it with
+    // both, as this end did: the two have agreed then.
+    let agreed = if acked.is_some() { !flags.contains(Flags::CWR) } else { flags.contains(Flags::CWR) };
+    conn.ecn = conn.ecn_request && flags.contains(Flags::ECE) && agreed;
     // The window of a SYN is not scaled.
     conn.snd.wnd = u64::from(seg.window);
     conn.snd.max_wnd = conn.snd.wnd;
@@ -249,6 +251,8 @@ fn turned_away(conn: &mut Tcb, seg: &Segment, now: Instant) {
 fn synchronized(context: &mut Context<'_>, conn: &mut Tcb, mut seg: Segment) {
     let now = context.now;
     let mut flags = seg.flags;
+    // The window of a segment with a SYN is not scaled (RFC 7323, section 2.2).
+    let mut window_shift = conn.snd.wscale;
     if flags.contains(Flags::SYN) {
         let again = conn.state == State::SynReceived && seg.seq == conn.rcv.irs;
         if again && flags.contains(Flags::ACK) && seg.ack == conn.seq(conn.snd.nxt) {
@@ -258,6 +262,7 @@ fn synchronized(context: &mut Context<'_>, conn: &mut Tcb, mut seg: Segment) {
             flags = flags.without(Flags::SYN);
             seg.flags = flags;
             seg.seq = seg.seq.wrapping_add(1);
+            window_shift = 0;
         } else if again && !flags.contains(Flags::ACK) {
             // The peer has not seen the answer to its SYN: it goes out again.
             recovery::send_again(conn, now);
@@ -380,7 +385,7 @@ fn synchronized(context: &mut Context<'_>, conn: &mut Tcb, mut seg: Segment) {
     let ack = widen(seg.ack, conn.seq(conn.snd.una), conn.snd.una);
     if conn.state == State::SynReceived {
         if ack > conn.snd.una as i64 && ack <= conn.snd.nxt as i64 {
-            conn.snd.wnd = u64::from(seg.window) << conn.snd.wscale;
+            conn.snd.wnd = u64::from(seg.window) << window_shift;
             conn.snd.max_wnd = conn.snd.max_wnd.max(conn.snd.wnd);
             conn.snd.wl1 = start.max(0) as u64;
             conn.snd.wl2 = ack as u64;
