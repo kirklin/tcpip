@@ -94,6 +94,32 @@ fn a_syn_that_brings_its_cookie_is_taken_with_its_data() {
 }
 
 #[test]
+fn an_answer_that_is_let_go_of_before_the_handshake_is_done_goes_out_whole() {
+    let (mut script, listener) = server();
+    let cookie = cookie_of(&mut script);
+    drop(listener.try_accept());
+    script.collect();
+    while script.next_sent().is_some() {}
+    let mut peer = Peer::v4(80);
+    let answer = syn(&mut script, &mut peer, cookie, b"GET / HTTP/1.1\r\n\r\n");
+    peer.seq = peer.seq.wrapping_add(18);
+    let stream = now(listener.try_accept().unwrap().accept()).unwrap();
+    assert_eq!(script.read(&stream), b"GET / HTTP/1.1\r\n\r\n");
+    // The application answers and lets go of the connection, as a server of one request does.
+    script.write(&stream, b"HTTP/1.1 200 OK\r\n\r\n");
+    drop(stream);
+    script.collect();
+    let response = peer.expect(&mut script);
+    assert_eq!((response.seq, &response.data[..], response.flags.contains(Flags::RST)), (answer.seq.wrapping_add(1), &b"HTTP/1.1 200 OK\r\n\r\n"[..], false));
+    let fin = peer.expect(&mut script);
+    assert_eq!(fin.flags, ACK | FIN);
+    script.expect_nothing();
+    // The peer's acknowledgment and FIN close the connection.
+    peer.send(&mut script, ACK | FIN, b"");
+    assert_eq!(peer.expect(&mut script).flags, ACK);
+}
+
+#[test]
 fn a_cookie_that_is_not_the_stacks_own_brings_no_data_in() {
     let (mut script, listener) = server();
     let mut peer = Peer::v4(80);

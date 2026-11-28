@@ -604,8 +604,9 @@ impl Drop for TcpStream {
             conn.write_waker = None;
             match conn.state {
                 State::Closed | State::TimeWait => {}
-                // A handshake nobody waits for any more is not worth finishing.
-                State::Pending | State::SynSent | State::SynReceived => abort(context, conn),
+                // A handshake nobody waits for any more is not worth finishing, unless Fast
+                // Open has the connection carry data already: that is sent, and closed after.
+                State::Pending | State::SynSent | State::SynReceived if !conn.opens_fast() => abort(context, conn),
                 // Data that arrived and was never read: the peer is told that it went nowhere.
                 _ if conn.rcv.queued > 0 => abort(context, conn),
                 _ => {
