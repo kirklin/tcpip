@@ -1,11 +1,12 @@
 //! Echo sockets, the echo requests for other hosts, and raw sockets.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use tcpip::wire::{icmpv4, icmpv6, ipv4, ipv6, protocol};
-use tcpip::{Answer, DropReason, Error, Interface, Local, Stack, UdpOptions};
+use tcpip::{Answer, DropReason, Error, Hook, Interface, Local, Stack, UdpOptions};
 use tcpip_sim::Script;
 use tcpip_sim::packet::{self, Ip, Sent, Transport, echo_request, udp};
 
@@ -260,6 +261,35 @@ fn a_raw_socket_gets_an_ipv6_packet_longer_than_the_largest_block() {
     assert_eq!(&packet.packet[..], &arriving[..]);
     drop(packet);
     assert_eq!(script.stack.memory_used(), 0);
+}
+
+/// A hook that lets every packet pass as it is.
+struct Passes;
+
+impl Hook for Passes {}
+
+#[test]
+fn a_payload_longer_than_a_packet_holds_is_refused_with_hooks_and_without() {
+    for hooked in [false, true] {
+        let mut script = Script::new();
+        if hooked {
+            script.stack.set_hooks(vec![Arc::new(Passes)]);
+        }
+        let socket = script.stack.raw_bind(132).unwrap();
+        // The length of an IPv4 packet counts its header; that of an IPv6 packet does not.
+        for (peer, header, longest) in [(Script::peer_v4(), 20, 65_515), (Script::peer_v6(), 48, 65_535)] {
+            assert_eq!(socket.try_send(None, peer, Bytes::from(vec![1u8; longest + 1])), Err(Error::MessageTooLong));
+            socket.try_send(None, peer, Bytes::from(vec![1u8; longest])).unwrap();
+            script.collect();
+            let mut carried = 0;
+            while let Some((_, sent)) = script.next_sent() {
+                assert!(sent.bytes.len() <= 1500);
+                carried += sent.bytes.len() - header;
+            }
+            assert_eq!(carried, longest, "the payload leaves in fragments, hooked: {hooked}");
+        }
+        assert_eq!(script.stack.memory_used(), 0);
+    }
 }
 
 #[test]

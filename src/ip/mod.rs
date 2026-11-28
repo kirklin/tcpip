@@ -791,6 +791,15 @@ fn hooks_out(context: &mut Context<'_>, path: &Path, egress: &mut Egress) -> Opt
 
 /// Sends a transport payload on its way along `path`.
 pub(crate) fn send(context: &mut Context<'_>, path: &Path, mut egress: Egress) -> Result<()> {
+    // An IPv4 header that has routers look into the packet carries an option for that.
+    let ip_len = header_len(egress.dst) + if egress.router_alert && egress.dst.is_ipv4() { ipv4::ROUTER_ALERT.len() } else { 0 };
+    let (transport_len, body_len) = (egress.header.len(), egress.body_len());
+    // The length of an IPv4 packet counts its header; that of an IPv6 packet what follows
+    // the fixed header.
+    let length = transport_len + body_len + if egress.dst.is_ipv4() { ip_len } else { 0 };
+    if length > 65_535 {
+        return Err(Error::MessageTooLong);
+    }
     // The hooks see the packet first; where one has changed its source, the packet goes
     // the same way from that address.
     let rewritten;
@@ -808,13 +817,7 @@ pub(crate) fn send(context: &mut Context<'_>, path: &Path, mut egress: Egress) -
     };
     context.inner.stats.ip.sent.fetch_add(1, Ordering::Relaxed);
     let iface = &path.interface;
-    // An IPv4 header that has routers look into the packet carries an option for that.
-    let ip_len = header_len(egress.dst) + if egress.router_alert && egress.dst.is_ipv4() { ipv4::ROUTER_ALERT.len() } else { 0 };
-    let (transport_len, body_len) = (egress.header.len(), egress.body_len());
     let total = ip_len + transport_len + body_len;
-    if total > 65_535 {
-        return Err(Error::MessageTooLong);
-    }
     if iface.is_loopback() {
         // The packet in one piece, in memory of exactly its size: whoever keeps its payload
         // is counted for what it holds and no more.
