@@ -175,6 +175,49 @@ fn no_more_syns_wait_than_the_listener_takes() {
 }
 
 #[test]
+fn a_connection_that_ends_before_the_application_takes_it_leaves_its_room() {
+    for handshake in [Handshake::Immediate, Handshake::OnAccept] {
+        let mut script = Script::new();
+        let options = ListenOptions { handshake, backlog: 2, ..ListenOptions::default() };
+        let listener = script.stack.tcp_listen(Local::Port(80), options).unwrap();
+        // Peers that wait for the application and reset their connections before it comes,
+        // many times over what the listener takes.
+        for port in 0..10u16 {
+            let mut peer = Peer::new(&format!("10.0.0.2:{}", 41_000 + port), "10.0.0.1:80");
+            if handshake == Handshake::Immediate {
+                peer.open(&mut script);
+            } else {
+                peer.send(&mut script, SYN, b"");
+            }
+            peer.send(&mut script, RST, b"");
+            script.expect_nothing();
+        }
+        assert_eq!(script.stack.connection_count(), 0);
+        // Those that come now are taken as ever: no cookie, no drop.
+        for port in [42_001, 42_002] {
+            let mut peer = Peer::new(&format!("10.0.0.2:{port}"), "10.0.0.1:80");
+            if handshake == Handshake::Immediate {
+                peer.open(&mut script);
+            } else {
+                peer.send(&mut script, SYN, b"");
+            }
+        }
+        let stats = script.stack.stats();
+        assert_eq!((stats.tcp().cookies_sent, stats.dropped(DropReason::Backlog)), (0, 0));
+        assert_eq!(listener.try_accept().unwrap().peer_addr().port(), 42_001);
+        assert_eq!(listener.try_accept().unwrap().peer_addr().port(), 42_002);
+        assert_eq!(listener.try_accept().err(), Some(Error::WouldBlock));
+    }
+}
+
+#[test]
+fn a_listener_takes_no_backlog_of_nothing() {
+    let script = Script::new();
+    let options = ListenOptions { backlog: 0, ..ListenOptions::default() };
+    assert_eq!(script.stack.tcp_listen(Local::Port(80), options).err(), Some(Error::InvalidInput));
+}
+
+#[test]
 fn a_listener_for_everything_learns_what_was_dialed() {
     let mut script = Script::with(Interface::ip().any_address(true));
     let options = ListenOptions { handshake: Handshake::OnAccept, ..ListenOptions::default() };

@@ -400,13 +400,15 @@ fn open(context: &mut Context<'_>, shard: &mut Shard, index: usize, segment: Seg
         conn.timers.close = Some(context.now + DECISION);
     }
     let id = shard.insert(index as u32, conn);
-    if !listener.ready(index as u32, id, &mut context.wakers)
-        && let Some(mut conn) = shard.take(id)
-    {
+    let mut conn = shard.take(id).expect("the connection was just put in");
+    if listener.ready(index as u32, id, &mut context.wakers) {
+        conn.listener = Some(listener);
+        conn.queued = true;
+    } else {
         // The listener closed in this very moment: nobody will take the connection.
         conn.fail(context, Error::Closed);
-        shard.put(conn);
     }
+    shard.put(conn);
     Some(id)
 }
 

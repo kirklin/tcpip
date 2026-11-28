@@ -12,7 +12,7 @@ use super::shard::ConnId;
 use super::{TcpOptions, cookie};
 use crate::error::{Error, Result};
 use crate::random::Key;
-use crate::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::sync::{Mutex, MutexGuard, RwLock};
 use crate::time::Instant;
 
@@ -57,10 +57,12 @@ impl Default for ListenOptions {
     }
 }
 
-/// The connections of a listener that are ready for the application.
+/// The connections of a listener that are ready for the application, and how many wait for
+/// their handshake. The shards of the stack count them under one lock.
 #[derive(Default)]
 struct Queue {
     ready: VecDeque<(u32, ConnId)>,
+    pending: usize,
     waker: Option<Waker>,
     closed: bool,
 }
@@ -70,8 +72,6 @@ pub(crate) struct Listener {
     pub local: Local,
     pub options: ListenOptions,
     queue: Mutex<Queue>,
-    /// How many connections wait for their handshake.
-    pending: AtomicUsize,
     /// When the listener last answered a SYN with a cookie, in milliseconds and one more;
     /// zero while it never has.
     cookie_given: AtomicU64,
@@ -84,21 +84,22 @@ impl Listener {
 
     /// Whether another connection may start its handshake; if so it counts from now on.
     pub fn admit(&self) -> bool {
-        let waiting = self.queue().ready.len() + self.pending.load(Ordering::Relaxed);
-        if waiting >= self.options.backlog {
+        let mut queue = self.queue();
+        if queue.ready.len() + queue.pending >= self.options.backlog {
             return false;
         }
-        self.pending.fetch_add(1, Ordering::Relaxed);
+        queue.pending += 1;
         true
     }
 
     /// Whether a connection whose handshake a cookie has carried may come in: it needs room
     /// among those that wait for the application. If so it counts from now on.
     pub fn admit_ready(&self) -> bool {
-        if self.queue().ready.len() >= self.options.backlog {
+        let mut queue = self.queue();
+        if queue.ready.len() >= self.options.backlog {
             return false;
         }
-        self.pending.fetch_add(1, Ordering::Relaxed);
+        queue.pending += 1;
         true
     }
 
@@ -115,20 +116,26 @@ impl Listener {
 
     /// A connection that was admitted is gone before its handshake was done.
     pub fn gone(&self) {
-        self.pending.fetch_sub(1, Ordering::Relaxed);
+        self.queue().pending -= 1;
     }
 
     /// A connection that was admitted is ready for the application. Returns whether the
     /// listener is still there to take it.
     pub fn ready(&self, shard: u32, id: ConnId, wakers: &mut Vec<Waker>) -> bool {
-        self.pending.fetch_sub(1, Ordering::Relaxed);
         let mut queue = self.queue();
+        queue.pending -= 1;
         if queue.closed {
             return false;
         }
         queue.ready.push_back((shard, id));
         wakers.extend(queue.waker.take());
         true
+    }
+
+    /// A connection that was ready is gone before the application took it: it counts no
+    /// longer.
+    pub fn left(&self, shard: u32, id: ConnId) {
+        self.queue().ready.retain(|ready| *ready != (shard, id));
     }
 
     /// The next connection that is ready, or the note that `waker` waits for one.
@@ -177,9 +184,13 @@ impl Listeners {
         Listeners { parts: std::array::from_fn(|_| RwLock::new(HashMap::with_hasher(key))), any: RwLock::new(None) }
     }
 
-    /// Adds a listener, unless another one is bound to the same thing.
+    /// Adds a listener, unless another one is bound to the same thing. A listener with a
+    /// backlog of nothing would take no connection.
     pub fn add(&self, local: Local, options: ListenOptions) -> Result<Arc<Listener>> {
-        let listener = Arc::new(Listener { local, options, queue: Mutex::new(Queue::default()), pending: AtomicUsize::new(0), cookie_given: AtomicU64::new(0) });
+        if options.backlog == 0 {
+            return Err(Error::InvalidInput);
+        }
+        let listener = Arc::new(Listener { local, options, queue: Mutex::new(Queue::default()), cookie_given: AtomicU64::new(0) });
         let key = match local {
             Local::Any => {
                 let mut any = self.any.write().unwrap_or_else(PoisonError::into_inner);
@@ -258,6 +269,7 @@ mod tests {
         assert_eq!(listeners.add(Local::Port(443), ListenOptions::default()).err(), Some(Error::AddressInUse));
         assert_eq!(listeners.add(Local::Any, ListenOptions::default()).err(), Some(Error::AddressInUse));
         assert_eq!(listeners.add(Local::Port(0), ListenOptions::default()).err(), Some(Error::InvalidInput));
+        assert_eq!(listeners.add(Local::Port(80), ListenOptions { backlog: 0, ..ListenOptions::default() }).err(), Some(Error::InvalidInput));
         assert!(listeners.uses_port(443) && !listeners.uses_port(80));
         listeners.remove(&port);
         assert!(Arc::ptr_eq(&listeners.find("10.0.0.2:443".parse().unwrap()).unwrap(), &any));
@@ -280,6 +292,11 @@ mod tests {
         assert_eq!(listener.next(None), Ok(Some((3, ConnId::NONE))));
         assert_eq!(listener.next(None), Ok(None));
         assert!(listener.admit());
+        assert!(listener.ready(4, ConnId::NONE, &mut wakers));
+        // One that is gone before the application took it counts no longer.
+        assert!(!listener.admit());
+        listener.left(4, ConnId::NONE);
+        assert!(listener.admit() && !listener.admit());
         assert!(listener.ready(4, ConnId::NONE, &mut wakers));
         assert_eq!(listener.close(), [(4, ConnId::NONE)]);
         assert!(!listener.ready(5, ConnId::NONE, &mut wakers));

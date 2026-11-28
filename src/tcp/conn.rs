@@ -284,6 +284,9 @@ pub(crate) struct Tcb {
     pub detached: bool,
     /// The listener the connection came in through, until the application has taken it.
     pub listener: Option<Arc<Listener>>,
+    /// The connection waits among those of its listener that are ready for the application;
+    /// before, it counts among those that wait for their handshake.
+    pub queued: bool,
     /// What the SYN of a connection that came in said, until the application has looked at
     /// it: its options, and the interface it arrived on.
     pub peer_syn: Option<Box<(tcp::Options, u32)>>,
@@ -436,6 +439,7 @@ impl Tcb {
             owned: false,
             detached: false,
             listener: None,
+            queued: false,
             peer_syn: None,
             ecn_request: false,
             ecn: false,
@@ -532,7 +536,11 @@ impl Tcb {
         self.timers = Timers::default();
         self.probe = None;
         if let Some(listener) = self.listener.take() {
-            listener.gone();
+            if self.queued {
+                listener.left(self.shard, self.id);
+            } else {
+                listener.gone();
+            }
         }
         self.wake_reader(&mut context.wakers);
         self.wake_writer(&mut context.wakers);

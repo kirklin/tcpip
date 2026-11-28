@@ -58,6 +58,8 @@ impl TcpListener {
             // A connection that has ended while it waited is gone, and is passed over.
             let taken = stream.with(|_, conn| {
                 conn.owned = true;
+                conn.listener = None;
+                conn.queued = false;
                 ((conn.tuple.local, conn.tuple.remote, conn.peer_syn.take()), false)
             });
             if let Ok((local, peer, Some(syn))) = taken {

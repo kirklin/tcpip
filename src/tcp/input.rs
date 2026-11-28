@@ -207,13 +207,17 @@ fn established(context: &mut Context<'_>, conn: &mut Tcb) {
     conn.state = if conn.snd.fin.is_some() { State::FinWait1 } else { State::Established };
     conn.snd.backoff = 0;
     conn.snd.retries = 0;
-    if let Some(listener) = conn.listener.take()
-        && !listener.ready(conn.shard, conn.id, &mut context.wakers)
+    if !conn.queued
+        && let Some(listener) = conn.listener.clone()
     {
-        // The listener is gone: nobody will take the connection.
-        output::reset(context, conn);
-        conn.fail(context, Error::Closed);
-        return;
+        if !listener.ready(conn.shard, conn.id, &mut context.wakers) {
+            // The listener is gone: nobody will take the connection.
+            conn.listener = None;
+            output::reset(context, conn);
+            conn.fail(context, Error::Closed);
+            return;
+        }
+        conn.queued = true;
     }
     conn.wake_writer(&mut context.wakers);
 }
