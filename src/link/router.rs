@@ -55,6 +55,14 @@ const DESYNC: Duration = Duration::from_secs(8640);
 /// How often another interface identifier is tried for an address that turned out to be
 /// taken (RFC 7217, section 6: IDGEN_RETRIES; RFC 8981: TEMP_IDGEN_RETRIES).
 const RETRIES: u8 = 3;
+/// How many routers, prefixes on the link, DNS servers and addresses made from prefixes an
+/// interface learns at most: what the routers on a link tell is little, and a host that
+/// advertises without end makes it learn no more than this. Addresses are as many as Linux
+/// makes (`max_addresses`).
+const MAX_ROUTERS: usize = 8;
+const MAX_PREFIXES: usize = 16;
+const MAX_DNS: usize = 8;
+const MAX_ADDRESSES: usize = 16;
 
 /// What an interface tells the hosts on its link in its router advertisements.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -347,12 +355,12 @@ fn advertised(context: &mut Context<'_>, packet: &Packet<'_>, hop_limit: u8, lif
     routers.heard = true;
     // Whether the router is a way out, and for how long.
     routers.routers.retain(|(known, _)| *known != router);
-    if lifetime > 0 {
+    if lifetime > 0 && routers.routers.len() < MAX_ROUTERS {
         routers.routers.push((router, now + Duration::from_secs(u64::from(lifetime))));
     }
     for server in &options.dns {
         routers.dns.retain(|(known, _)| known != server);
-        if options.dns_lifetime > 0 {
+        if options.dns_lifetime > 0 && routers.dns.len() < MAX_DNS {
             routers.dns.push((*server, after(now, options.dns_lifetime)));
         }
     }
@@ -365,7 +373,7 @@ fn advertised(context: &mut Context<'_>, packet: &Packet<'_>, hop_limit: u8, lif
         }
         if information.on_link {
             routers.on_link.retain(|(known, _)| *known != prefix);
-            if information.valid_lifetime > 0 {
+            if information.valid_lifetime > 0 && routers.on_link.len() < MAX_PREFIXES {
                 routers.on_link.push((prefix, after(now, information.valid_lifetime)));
             }
         }
@@ -409,7 +417,8 @@ fn advertised(context: &mut Context<'_>, packet: &Packet<'_>, hop_limit: u8, lif
         for temporary in [false, true] {
             // A temporary address is made only while it would be of use for a while.
             let worth = !temporary || information.preferred_lifetime as u64 > REGEN_ADVANCE.as_secs();
-            if !has[usize::from(temporary)] && worth {
+            let room = routers.made.len() + to_make.len() < MAX_ADDRESSES;
+            if !has[usize::from(temporary)] && worth && room {
                 to_make.push((network, temporary, valid, preferred, desync));
             }
         }
@@ -504,6 +513,7 @@ pub(crate) fn expire(context: &mut Context<'_>, iface: &Arc<Iface>) {
             successors.push((made.prefix, stays.valid, stays.preferred));
         }
     }
+    successors.truncate(MAX_ADDRESSES.saturating_sub(routers.made.len()));
     drop(routers);
     for addr in gone {
         let _ = crate::stack::remove_address(context.inner, iface.id, IpAddr::V6(addr));

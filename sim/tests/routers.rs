@@ -241,6 +241,35 @@ fn the_addresses_a_host_made_last_as_long_as_the_prefix_says() {
 }
 
 #[test]
+fn a_host_learns_no_more_from_advertisements_than_a_link_has() {
+    let mut script = host(6);
+    let network = |index: u16| Ipv6Addr::new(0x2001, 0xdb8, 0x100 + index, 0, 0, 0, 0, 0);
+    // Advertisements from many routers, each with many prefixes and DNS servers.
+    for router in 0..20u16 {
+        let prefixes = (0..10).map(|index| ndp::PrefixInformation { prefix: network(router * 10 + index), prefix_len: 64, on_link: true, autonomous: true, valid_lifetime: 86_400, preferred_lifetime: 3600 });
+        let mac = Address([2, 0, 0, 0, 1, router as u8]);
+        let options = ndp::Options {
+            source_link: Some(mac),
+            prefixes: prefixes.collect(),
+            dns: (0..4).map(|index| Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, router, 0x53 + index)).collect(),
+            dns_lifetime: 600,
+            ..ndp::Options::default()
+        };
+        let message = ndp::Message::RouterAdvert { hop_limit: 64, managed: false, other: false, lifetime: 1800, reachable_time: 0, retransmit_time: 0, options };
+        let src = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x100 + router);
+        script.inject(&packet::in_frame(Address([0x33, 0x33, 0, 0, 0, 1]), mac, &packet::ndp(src, v6("ff02::1"), &message)));
+    }
+    let made = script.interface.addresses().iter().filter(|prefix| matches!(prefix.addr(), IpAddr::V6(addr) if addr.segments()[..2] == [0x2001, 0xdb8])).count();
+    assert_eq!(made, 16, "as many addresses as Linux makes");
+    assert_eq!(script.interface.dns_servers().len(), 8);
+    // The first prefixes are on the link; what lies beyond goes through the router heard
+    // of last among those that were taken.
+    let next_hop = |dst: Ipv6Addr| script.stack.route(IpAddr::V6(dst)).unwrap().1;
+    assert_eq!(next_hop(network(15) | Ipv6Addr::from(9u128)), IpAddr::V6(network(15) | Ipv6Addr::from(9u128)));
+    assert_eq!(next_hop(network(16) | Ipv6Addr::from(9u128)), IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x107)));
+}
+
+#[test]
 fn the_address_that_changes_gets_a_successor_before_it_stops_being_used() {
     let mut script = host(5);
     let week = 7 * 86_400;

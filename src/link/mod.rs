@@ -6,7 +6,7 @@ pub(crate) mod group;
 pub(crate) mod neighbor;
 pub(crate) mod router;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::{Arc, PoisonError};
 
@@ -40,8 +40,9 @@ impl std::fmt::Debug for Link {
 }
 
 /// Something the link layer has to do at a later moment. An event that has lost its reason by
-/// then finds that out when it comes due.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// then finds that out when it comes due. Whatever sets one notes its moment where the event
+/// looks when it comes: of each event, only the one that was set last waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Event {
     /// The entry of a neighbor asks again, or gives up.
     Neighbor { iface: u32, addr: IpAddr },
@@ -59,9 +60,23 @@ pub(crate) enum Event {
     Learned { iface: u32 },
 }
 
+/// The events that wait: by when they are due, and each with its moment.
+#[derive(Default)]
+struct Queue {
+    by_time: BTreeMap<(Instant, u64), Event>,
+    by_event: HashMap<Event, (Instant, u64)>,
+}
+
+impl Queue {
+    /// When the first event is due, in nanoseconds; the largest number while there is none.
+    fn first(&self) -> u64 {
+        self.by_time.keys().next().map_or(u64::MAX, |(at, _)| at.as_nanos())
+    }
+}
+
 /// The events of the link layer of a stack, by when they are due.
 pub(crate) struct Timers {
-    queue: Mutex<BTreeMap<(Instant, u64), Event>>,
+    queue: Mutex<Queue>,
     /// Counts the events, to tell those of one moment apart.
     count: AtomicU64,
     /// When the first event is due, in nanoseconds; the largest number while there is none.
@@ -70,7 +85,7 @@ pub(crate) struct Timers {
 
 impl Timers {
     pub fn new() -> Timers {
-        Timers { queue: Mutex::new(BTreeMap::new()), count: AtomicU64::new(0), next: AtomicU64::new(u64::MAX) }
+        Timers { queue: Mutex::new(Queue::default()), count: AtomicU64::new(0), next: AtomicU64::new(u64::MAX) }
     }
 
     /// When the first event is due.
@@ -82,16 +97,21 @@ impl Timers {
     }
 }
 
-/// Has `event` happen at `at`. Whoever sleeps until the next timer of the stack is woken if
-/// this one comes before it.
+/// Has `event` happen at `at`, in place of the moment it was set for before. Whoever sleeps
+/// until the next timer of the stack is woken if this one comes before it.
 pub(crate) fn schedule(inner: &Inner, at: Instant, event: Event) {
     let timers = &inner.link_timers;
     let mut queue = timers.queue.lock().unwrap_or_else(PoisonError::into_inner);
-    let earlier = queue.keys().next().is_none_or(|(first, _)| at < *first);
-    queue.insert((at, timers.count.fetch_add(1, Ordering::Relaxed)), event);
-    if earlier {
-        timers.next.store(at.as_nanos(), Ordering::Release);
-        drop(queue);
+    let before = queue.first();
+    let key = (at, timers.count.fetch_add(1, Ordering::Relaxed));
+    if let Some(earlier) = queue.by_event.insert(event, key) {
+        queue.by_time.remove(&earlier);
+    }
+    queue.by_time.insert(key, event);
+    let first = queue.first();
+    timers.next.store(first, Ordering::Release);
+    drop(queue);
+    if first < before {
         inner.ring_alarm();
     }
 }
@@ -106,11 +126,12 @@ pub(crate) fn expire(context: &mut Context<'_>) {
         }
         let event = {
             let mut queue = timers.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            let due = queue.first_key_value().filter(|((at, _), _)| *at <= context.now).map(|(key, event)| (*key, *event));
-            if let Some((key, _)) = due {
-                queue.remove(&key);
+            let due = queue.by_time.first_key_value().filter(|((at, _), _)| *at <= context.now).map(|(key, event)| (*key, *event));
+            if let Some((key, event)) = due {
+                queue.by_time.remove(&key);
+                queue.by_event.remove(&event);
             }
-            timers.next.store(queue.keys().next().map_or(u64::MAX, |(at, _)| at.as_nanos()), Ordering::Release);
+            timers.next.store(queue.first(), Ordering::Release);
             due.map(|(_, event)| event)
         };
         let Some(event) = event else { return };

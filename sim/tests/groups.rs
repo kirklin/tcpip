@@ -135,6 +135,22 @@ fn a_query_is_answered_with_the_groups_the_interface_listens_to() {
 }
 
 #[test]
+fn queries_that_ask_for_answers_later_and_at_once_leave_no_timers_behind() {
+    let mut script = Script::new();
+    script.interface.join_group("239.1.2.3".parse().unwrap()).unwrap();
+    script.sleep(Duration::from_secs(2));
+    igmp_sent(&mut script);
+    let query = |within: Duration| from_router("224.0.0.1", &igmp::Message::Query { version: igmp::Version::V3, max_response: within, group: Ipv4Addr::UNSPECIFIED });
+    for _ in 0..100 {
+        script.inject(&query(Duration::from_millis(12_700)));
+        script.inject(&query(Duration::ZERO));
+        script.sleep(Duration::from_millis(1));
+    }
+    assert_eq!(igmp_sent(&mut script).len(), 100, "each pair is answered once, at once");
+    assert_eq!(script.stack.next_timer(), None, "nothing waits for the answers that came sooner");
+}
+
+#[test]
 fn a_router_of_the_older_version_is_answered_in_its_version() {
     let mut script = Script::new();
     for group in ["239.1.2.3", "239.4.5.6"] {
