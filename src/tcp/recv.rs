@@ -203,7 +203,7 @@ impl Receiver {
                     window += 2 * window * u128::from(taken - tuning.most) / u128::from(tuning.most);
                 }
                 // The payload, in the memory that payload has been arriving in.
-                let wanted = (window * 1024 / u128::from(self.ratio.max(1))).min(u128::from(most)) as u64;
+                let wanted = (window * 1024 / u128::from(self.ratio)).min(u128::from(most)) as u64;
                 self.buffer = self.buffer.max(wanted);
             }
             tuning.most = taken;
@@ -428,8 +428,10 @@ impl Receiver {
             self.queued += len;
             self.charged += charge;
             // The share of payload in what is counted, smoothed with a weight of one eighth.
+            // It never reaches zero: a window of nothing would stay shut whatever the buffer
+            // holds.
             if let Some(share) = (len * 1024).checked_div(charge) {
-                self.ratio = (self.ratio * 7 + share.min(1024)) / 8;
+                self.ratio = ((self.ratio * 7 + share.min(1024)) / 8).max(1);
             }
             self.queue.push_back(chunk);
         }

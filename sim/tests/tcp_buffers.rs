@@ -6,9 +6,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use tcpip::tcp::Algorithm;
 use tcpip::wire::tcp::Flags;
-use tcpip::{DropReason, Error, Interface, ListenOptions, Local, Received, Stack, TcpOptions, TcpStream};
+use tcpip::{Data, DropReason, Error, Interface, ListenOptions, Local, Received, Stack, TcpOptions, TcpStream};
 use tcpip_sim::packet::Segment;
 use tcpip_sim::{Peer, Script, now};
+use xtun_wire::Checksum;
 
 const ACK: Flags = Flags::ACK;
 const SYN: Flags = Flags::SYN;
@@ -134,6 +135,44 @@ fn a_scaled_window_closes_on_a_buffer_that_nobody_reads_from() {
     assert_eq!(stream.info().receive_queued as usize, sent);
     let stats = script.stack.stats();
     assert_eq!((stats.dropped(DropReason::ReceiveBuffer), stats.dropped(DropReason::OutOfWindow)), (0, 0));
+}
+
+#[test]
+fn small_segments_that_each_keep_a_block_of_their_own_leave_the_window_open() {
+    let mut script = Script::new();
+    let options = TcpOptions { receive_buffer: (4096, 4096), ..TcpOptions::default() };
+    let (mut peer, stream) = open(&mut script, 80, 40_000, options);
+    // The device hands every frame over in a block of 2 KiB, and every frame carries one
+    // byte; the application takes each at once. Many more of them than a window holds.
+    let mut received = Vec::new();
+    for index in 0..3000u32 {
+        let frame = Bytes::from(peer.segment(&script, ACK, &[index as u8]).build());
+        script.inject_all([Received { data: Data::Owned { bytes: frame, memory: 2048 }, checksum: Checksum::Unverified, gso: None }]);
+        peer.seq = peer.seq.wrapping_add(1);
+        received.extend(script.read(&stream));
+        while script.next_sent_pending() {
+            peer.expect(&mut script);
+        }
+    }
+    assert_eq!(received, (0..3000u32).map(|index| index as u8).collect::<Vec<_>>());
+    assert_eq!(script.stack.stats().dropped(DropReason::OutOfWindow), 0);
+    assert!(stream.info().window >= 2048, "{:?}", stream.info());
+}
+
+#[test]
+fn a_window_scaled_for_a_large_buffer_opens_on_a_small_one() {
+    let mut script = Script::new();
+    // The window field counts in units of 16 KiB, and the buffer starts out smaller.
+    let options = TcpOptions { receive_buffer: (1000, 1 << 30), ..TcpOptions::default() };
+    let (mut peer, stream) = open(&mut script, 80, 40_000, options);
+    for _ in 0..4 {
+        send(&mut script, &mut peer, 1000);
+        assert_eq!(script.read(&stream).len(), 1000);
+        script.sleep(ms(100));
+        let ack = last(&mut script, &mut peer);
+        assert_eq!(ack.ack, peer.seq);
+        assert!(ack.window > 0, "the window is open: {:?}", stream.info());
+    }
 }
 
 #[test]

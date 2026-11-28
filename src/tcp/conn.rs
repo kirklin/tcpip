@@ -364,8 +364,11 @@ impl Tcb {
     /// `iss`, in the state `state`, with a path MTU of `mtu`.
     pub fn new(tuple: Tuple, state: State, options: TcpOptions, iss: u32, mtu: usize, now: Instant) -> Tcb {
         let mss = mss_for(mtu, tuple.remote.ip()).min(options.max_segment.map_or(u32::MAX, u32::from)).max(MIN_MSS);
-        let buffer = u64::from(options.receive_buffer.0);
         let wscale = window_scale(options.receive_buffer.1);
+        // The buffer starts out large enough for a window of two units of the window field,
+        // with half of it taken as payload: once data has moved the window on by less than a
+        // unit, the field still tells of one. A window that the field cannot tell is none.
+        let buffer = u64::from(options.receive_buffer.0).max(4 << wscale);
         Tcb {
             tuple,
             state,

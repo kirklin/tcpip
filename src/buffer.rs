@@ -51,10 +51,11 @@ impl Pool {
         CLASSES.iter().copied().find(|size| len <= *size)
     }
 
-    /// Whether `len` bytes that keep `memory` bytes allocated are better copied: they fit into a
-    /// block of at most half that memory.
+    /// Whether `len` bytes that keep `memory` bytes allocated are better copied: the memory
+    /// that [`Pool::whole`] gives them is at most half of that.
     pub fn worth_copying(len: usize, memory: usize) -> bool {
-        Pool::class_for(len).is_some_and(|size| size <= memory / 2)
+        let copied = if len < CLASSES[0] { len } else { Pool::class_for(len).unwrap_or(len) };
+        copied <= memory / 2
     }
 
     /// An empty block of the size with index `class`.
@@ -500,6 +501,13 @@ mod tests {
         assert!(!Pool::worth_copying((16 << 10) + 1, block));
         assert!(!Pool::worth_copying(1_500, 2_048));
         assert!(Pool::worth_copying(1_500, 4_096));
+        // Below the smallest size a copy keeps its own length.
+        assert!(Pool::worth_copying(41, 2_048));
+        assert!(Pool::worth_copying(1_024, 2_048));
+        assert!(!Pool::worth_copying(1_025, 2_048));
+        // Beyond the largest size too.
+        assert!(Pool::worth_copying(65_575, 131_150));
+        assert!(!Pool::worth_copying(65_575, 131_149));
     }
 
     #[test]
