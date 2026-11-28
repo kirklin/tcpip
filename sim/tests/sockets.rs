@@ -249,6 +249,20 @@ fn a_raw_socket_gets_a_copy_of_what_arrives_with_its_protocol() {
 }
 
 #[test]
+fn a_raw_socket_gets_an_ipv6_packet_longer_than_the_largest_block() {
+    let mut script = Script::new();
+    let socket = script.stack.raw_bind(132).unwrap();
+    // A payload of 65,535 bytes: with its fixed header the packet is 65,575 bytes long.
+    let arriving = Ip::new(Script::peer_v6(), Script::local_v6(), 132).build(&vec![3u8; 65_535]);
+    script.inject(&arriving);
+    let packet = socket.try_recv().unwrap();
+    assert_eq!((packet.packet.len(), packet.payload_at, packet.payload().len()), (65_575, 40, 65_535));
+    assert_eq!(&packet.packet[..], &arriving[..]);
+    drop(packet);
+    assert_eq!(script.stack.memory_used(), 0);
+}
+
+#[test]
 fn at_the_memory_limit_sockets_take_nothing_more() {
     const LIMIT: u64 = 20_000;
     let mut script = Script::with_stack(Stack::builder().memory_limit(LIMIT), Interface::ip().any_address(true));

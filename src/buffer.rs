@@ -70,22 +70,23 @@ impl Pool {
     pub fn block(&self, len: usize) -> BlockMut {
         match CLASSES.iter().rposition(|size| *size <= len) {
             Some(class) => self.block_of(class),
-            None => BlockMut { data: vec![0u8; len].into_boxed_slice(), len: 0, class: None, pool: self.0.clone() },
+            None => self.measured(len),
         }
     }
 
     /// An empty block that holds `len` bytes in one piece: the smallest size that does, or
-    /// below the smallest size memory of exactly `len` bytes, as [`Pool::block`] gives it.
-    ///
-    /// # Panics
-    ///
-    /// When `len` is more than the largest size.
+    /// below the smallest size and above the largest memory of exactly `len` bytes, which
+    /// belongs to no size and is freed when it is let go.
     pub fn whole(&self, len: usize) -> BlockMut {
-        if len < CLASSES[0] {
-            return self.block(len);
+        match CLASSES.iter().position(|size| len <= *size) {
+            Some(class) if len >= CLASSES[0] => self.block_of(class),
+            _ => self.measured(len),
         }
-        let class = CLASSES.iter().position(|size| len <= *size).expect("no block holds that many bytes");
-        self.block_of(class)
+    }
+
+    /// An empty block of exactly `len` bytes, which belongs to no size.
+    fn measured(&self, len: usize) -> BlockMut {
+        BlockMut { data: vec![0u8; len].into_boxed_slice(), len: 0, class: None, pool: self.0.clone() }
     }
 
     /// `data` copied into blocks, as few and as full as its length allows.
@@ -473,6 +474,22 @@ mod tests {
         assert_eq!(pool.block(1 << 20).capacity(), 64 << 10);
         assert_eq!(Pool::class_for(2049), Some(16 << 10));
         assert_eq!(Pool::class_for((64 << 10) + 1), None);
+    }
+
+    #[test]
+    fn a_whole_block_is_cut_to_measure_beyond_the_largest_size() {
+        let pool = Pool::new();
+        assert_eq!(pool.whole(700).capacity(), 700);
+        assert_eq!(pool.whole(2049).capacity(), 16 << 10);
+        assert_eq!(pool.whole(64 << 10).capacity(), 64 << 10);
+        // An IPv6 packet with a payload of 65,535 bytes behind its header of forty.
+        let mut large = pool.whole(65_575);
+        assert_eq!(large.capacity(), 65_575);
+        assert_eq!(large.put(&[9; 65_575]), 65_575);
+        let (bytes, size) = large.freeze();
+        assert_eq!((bytes.len(), size), (65_575, 65_575));
+        drop(bytes);
+        assert_eq!(pool.free(), [0, 0, 0], "it belongs to no size of the pool and is freed");
     }
 
     #[test]
