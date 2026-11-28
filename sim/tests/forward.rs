@@ -216,6 +216,35 @@ fn a_segment_is_passed_on_whole_where_the_device_takes_it_and_in_packets_where_n
 }
 
 #[test]
+fn a_checksum_left_to_be_finished_beyond_the_end_of_the_packet_is_dropped() {
+    for (src, dst, header) in [("10.0.0.2:4000", "10.0.1.2:53", 20u16), ("[fd00::2]:4000", "[fd01::2]:53", 40)] {
+        for finishes in [false, true] {
+            let far = Interface::ip().offload(Offload { tcp_segments: false, udp_segments: false, checksum: finishes });
+            let router = Router::new(Interface::ip(), far);
+            // A datagram in a frame with padding behind it, as the device hands it over:
+            // the sum of the pseudo header where the checksum goes.
+            let mut frame = udp(addr(src), addr(dst), b"ab");
+            let at = usize::from(header) + 6;
+            let pseudo = Ip::new(addr(src).ip(), addr(dst).ip(), protocol::UDP).pseudo(10).fold();
+            frame[at..at + 2].copy_from_slice(&pseudo.to_be_bytes());
+            frame.resize(frame.len() + 30, 0);
+            // A checksum that would lie in the padding, or in the IP header.
+            for (start, offset) in [(header, 16), (header - 4, 6)] {
+                router.near.input(router.now, [Received { checksum: Checksum::Partial { start, offset }, ..Received::borrowed(&frame) }]);
+            }
+            assert!(router.passed_on().is_empty());
+            assert_eq!(router.drops(DropReason::TransportHeader), 2);
+            // One where the datagram has it goes on.
+            router.near.input(router.now, [Received { checksum: Checksum::Partial { start: header, offset: 6 }, ..Received::borrowed(&frame) }]);
+            let sent = router.sent(&router.far);
+            assert_eq!((sent.len(), sent[0].partial), (1, finishes));
+            assert_eq!(sent[0].parse().transport, Transport::Udp(4000, 53, b"ab".to_vec()));
+            assert_eq!(router.stack.memory_used(), 0);
+        }
+    }
+}
+
+#[test]
 fn a_packet_that_is_passed_on_to_an_ethernet_waits_for_its_neighbor() {
     let own = Address([2, 0, 0, 0, 1, 1]);
     let mut router = Router::new(Interface::ip(), Interface::ethernet(own).conflict_detection(false));

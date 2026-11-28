@@ -275,6 +275,15 @@ fn header_error(error: wire::Error) -> DropReason {
     }
 }
 
+/// Whether a checksum that the device left to be finished lies behind the IP header and
+/// within the packet, whose length may be less than that of the frame.
+fn partial_fits(checksum: Checksum, header_len: usize, total_len: usize) -> bool {
+    match checksum {
+        Checksum::Partial { start, offset } => usize::from(start) >= header_len && usize::from(start) + usize::from(offset) + 2 <= total_len,
+        _ => true,
+    }
+}
+
 fn input_v4<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8], batch: &mut Batch<'f>) {
     let Arrival { iface, port, origin, checksum, gso, link_src, hooked } = arrival;
     // Packets of the stack to itself were never on a wire.
@@ -287,6 +296,9 @@ fn input_v4<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8],
     }
     if header.source_route {
         return context.dropped(DropReason::SourceRoute);
+    }
+    if !partial_fits(checksum, header.header_len, header.total_len) {
+        return context.dropped(DropReason::TransportHeader);
     }
     // A packet that was put together from fragments, or that a hook changed, has been
     // counted when it arrived.
@@ -400,6 +412,9 @@ fn input_v6<'f>(context: &mut Context<'_>, arrival: Arrival<'f>, data: &'f [u8],
     };
     if !valid_source_v6(header.src, iface.is_loopback()) {
         return context.dropped(DropReason::IpSource);
+    }
+    if !partial_fits(checksum, ipv6::HEADER_LEN, header.total_len()) {
+        return context.dropped(DropReason::TransportHeader);
     }
     let data = &data[..header.total_len()];
     if hooked == 0 {
