@@ -359,12 +359,16 @@ fn fragment_in(context: &mut Context<'_>, packet: &Packet<'_>, key: reassembly::
     if inner.memory.pressure() == Pressure::Full {
         return context.dropped(DropReason::MemoryLimit);
     }
-    let outcome = {
+    let (outcome, sooner) = {
         let mut waiting = inner.reassembly.lock().unwrap_or_else(PoisonError::into_inner);
         let outcome = waiting.add(&inner.memory, context.now, key, fragment);
-        inner.note_reassembly(waiting.next_deadline());
-        outcome
+        (outcome, inner.note_reassembly(waiting.next_deadline()))
     };
+    // A fragment that the application sent to the stack itself arrives with no task
+    // awake to see the new deadline.
+    if sooner {
+        inner.ring_alarm();
+    }
     match outcome {
         reassembly::Outcome::Kept => {}
         reassembly::Outcome::Dropped(reason) => context.dropped(reason),
@@ -394,6 +398,7 @@ pub(crate) fn expire_fragments(context: &mut Context<'_>) {
     {
         let mut waiting = inner.reassembly.lock().unwrap_or_else(PoisonError::into_inner);
         let given_up = waiting.expire(&inner.memory, context.now, &mut expired);
+        // What is left runs out later than what was given up: nobody is woken for it.
         inner.note_reassembly(waiting.next_deadline());
         for _ in 0..given_up {
             context.dropped(DropReason::Reassembly);

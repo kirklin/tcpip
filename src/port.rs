@@ -144,10 +144,13 @@ impl Budget {
         if !wakers.iter().any(|waiting| waiting.will_wake(waker)) {
             wakers.push(waker.clone());
         }
-        self.waiting.store(true, Ordering::Release);
+        // Whoever takes packets away changes the count first and looks at the flag then;
+        // this side sets the flag first and looks at the count then. In one order for
+        // both sides, one of them sees what the other did.
+        self.waiting.store(true, Ordering::SeqCst);
         drop(wakers);
         // The device may have taken the packets in between.
-        self.has_room() && {
+        self.queued.load(Ordering::SeqCst) < self.limit && {
             self.wake();
             true
         }
@@ -155,8 +158,8 @@ impl Budget {
 
     /// Counts `bytes` as gone to the device.
     fn sent(&self, bytes: u64) {
-        let left = self.queued.fetch_sub(bytes, Ordering::AcqRel) - bytes;
-        if left < self.limit && self.waiting.load(Ordering::Acquire) {
+        let left = self.queued.fetch_sub(bytes, Ordering::SeqCst) - bytes;
+        if left < self.limit && self.waiting.load(Ordering::SeqCst) {
             self.wake();
         }
     }
@@ -485,9 +488,11 @@ impl Drop for Outgoing {
             match packet.owner {
                 Some(Owner::Connection { flow, shard, id }) => {
                     // A connection that stopped because too much of its data waited here
-                    // goes on once enough of it is gone.
-                    let left = flow.queued.fetch_sub(len as u64, Ordering::AcqRel) - len as u64;
-                    if flow.waiting.load(Ordering::Acquire) && left <= flow.resume_at.load(Ordering::Acquire) && flow.waiting.swap(false, Ordering::AcqRel) {
+                    // goes on once enough of it is gone. The count changes before the flag
+                    // is looked at, in one order with the connection, which sets the flag
+                    // before it looks at the count.
+                    let left = flow.queued.fetch_sub(len as u64, Ordering::SeqCst) - len as u64;
+                    if flow.waiting.load(Ordering::SeqCst) && left <= flow.resume_at.load(Ordering::Acquire) && flow.waiting.swap(false, Ordering::AcqRel) {
                         resumed.push((shard, id));
                     }
                 }

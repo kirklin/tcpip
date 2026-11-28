@@ -619,9 +619,12 @@ impl Inner {
         }
     }
 
-    /// Notes when the first of the packets that wait for fragments runs out of time.
-    pub fn note_reassembly(&self, deadline: Option<Instant>) {
-        self.reassembly_next.store(deadline.map_or(u64::MAX, |deadline| deadline.as_nanos()), Ordering::Release);
+    /// Notes when the first of the packets that wait for fragments runs out of time, and
+    /// returns whether that is sooner than before: whoever sleeps until the next timer of the
+    /// stack is then to be woken, once no lock is held.
+    pub fn note_reassembly(&self, deadline: Option<Instant>) -> bool {
+        let next = deadline.map_or(u64::MAX, |deadline| deadline.as_nanos());
+        next < self.reassembly_next.swap(next, Ordering::AcqRel)
     }
 
     /// Notes what the interface `iface` has learned from the routers on its link, in place of

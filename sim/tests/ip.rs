@@ -467,6 +467,22 @@ impl Woken {
 }
 
 #[test]
+fn a_fragment_the_stack_sends_itself_wakes_whoever_sleeps_until_the_next_timer() {
+    let script = Script::new();
+    let socket = script.stack.raw_bind(132).unwrap();
+    let (woken, waker) = Woken::new();
+    script.stack.watch_timer(&waker);
+    assert_eq!(script.stack.next_timer(), None);
+    let mut header = Ip::new(Script::local_v4(), Script::local_v4(), 132);
+    header.id = 7;
+    header.more_fragments = true;
+    socket.try_send_packet(Bytes::from(header.build(&[1u8; 8]))).unwrap();
+    // The fragment waits for the rest of its packet until a timer runs out.
+    assert!(script.stack.next_timer().is_some());
+    assert_eq!(woken.times(), 1);
+}
+
+#[test]
 fn tasks_that_wait_for_packets_are_woken_one_at_a_time() {
     let script = Script::new();
     let now = script.now();

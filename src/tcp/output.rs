@@ -441,9 +441,11 @@ fn queue_room(conn: &Tcb, segment: u64) -> bool {
         return true;
     }
     flow.resume_at.store(limit / 2, Ordering::Release);
-    flow.waiting.store(true, Ordering::Release);
+    // The flag is set before the count is looked at again, in one order with the device,
+    // which changes the count before it looks at the flag: one of the two sees the other.
+    flow.waiting.store(true, Ordering::SeqCst);
     // The device may have taken the packets in between.
-    if flow.queued.load(Ordering::Acquire) <= limit / 2 {
+    if flow.queued.load(Ordering::SeqCst) <= limit / 2 {
         flow.waiting.store(false, Ordering::Release);
         return true;
     }
