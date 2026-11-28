@@ -30,6 +30,9 @@ use crate::wire::{ethernet, protocol, udp};
 
 /// The first of the ports that the stack gives to sockets that name none (RFC 6335, section 6).
 const FIRST_EPHEMERAL: u16 = 49_152;
+/// How many datagrams a segment that the device cuts holds at most: as many as Linux takes in
+/// one from a device, as its kernels have long counted (`UDP_MAX_SEGMENTS`).
+const MAX_SEGMENTS: usize = 64;
 
 /// How a UDP socket is set up.
 #[derive(Clone, Debug)]
@@ -189,8 +192,12 @@ impl Shared {
     }
 }
 
-/// The sockets by what they are bound to: an address and a port, or a port alone.
-type Bound = HashMap<(Option<IpAddr>, u16), Arc<Shared>, Key>;
+/// The sockets by what they are bound to, an address and a port or a port alone, and how
+/// many are bound to each port.
+struct Bound {
+    sockets: HashMap<(Option<IpAddr>, u16), Arc<Shared>, Key>,
+    ports: HashMap<u16, usize, Key>,
+}
 
 /// What the sockets of a stack are bound to.
 pub(crate) struct Sockets {
@@ -202,7 +209,7 @@ pub(crate) struct Sockets {
 
 impl Sockets {
     pub fn new(key: Key) -> Sockets {
-        Sockets { bound: RwLock::new(HashMap::with_hasher(key)), any: RwLock::new(None), key }
+        Sockets { bound: RwLock::new(Bound { sockets: HashMap::with_hasher(key), ports: HashMap::with_hasher(key) }), any: RwLock::new(None), key }
     }
 
     /// Binds a socket to `local`. A port of zero is one for the stack to choose: `first` is
@@ -239,21 +246,25 @@ impl Sockets {
         let mut bound = self.bound.write().unwrap_or_else(PoisonError::into_inner);
         let port = match port {
             0 => {
-                // The first port from `first` on that nothing is bound to, on this address or
-                // on all.
+                // The first port from `first` on that nothing is bound to: for an address, on
+                // that address or on all; for all addresses, on any.
                 let span = u32::from(u16::MAX - FIRST_EPHEMERAL) + 1;
                 let start = u32::from(first) % span;
-                let free = |port: &u16| !bound.contains_key(&(addr, *port)) && !bound.contains_key(&(None, *port));
+                let free = |port: &u16| match addr {
+                    Some(_) => !bound.sockets.contains_key(&(addr, *port)) && !bound.sockets.contains_key(&(None, *port)),
+                    None => !bound.ports.contains_key(port),
+                };
                 (0..span).map(|step| FIRST_EPHEMERAL + ((start + step) % span) as u16).find(free).ok_or(Error::AddressInUse)?
             }
-            port if bound.contains_key(&(addr, port)) => return Err(Error::AddressInUse),
+            port if bound.sockets.contains_key(&(addr, port)) => return Err(Error::AddressInUse),
             port => port,
         };
         let socket = make(match addr {
             Some(ip) => Local::Addr(SocketAddr::new(ip, port)),
             None => Local::Port(port),
         });
-        bound.insert((addr, port), socket.clone());
+        bound.sockets.insert((addr, port), socket.clone());
+        *bound.ports.entry(port).or_default() += 1;
         Ok(socket)
     }
 
@@ -274,20 +285,28 @@ impl Sockets {
 
     fn remove(&self, key: (Option<IpAddr>, u16), socket: &Arc<Shared>) {
         let mut bound = self.bound.write().unwrap_or_else(PoisonError::into_inner);
-        if bound.get(&key).is_some_and(|current| Arc::ptr_eq(current, socket)) {
-            bound.remove(&key);
+        if bound.sockets.get(&key).is_some_and(|current| Arc::ptr_eq(current, socket)) {
+            bound.sockets.remove(&key);
+            let count = bound.ports.get_mut(&key.1).expect("a bound port is counted");
+            *count -= 1;
+            if *count == 0 {
+                bound.ports.remove(&key.1);
+            }
         }
     }
 
-    /// The socket that takes datagrams for `local`: the one bound to that address and port,
-    /// or to that port, or to everything.
-    fn find(&self, local: SocketAddr) -> Option<Arc<Shared>> {
+    /// The socket that takes datagrams between `local` and `remote`: the one bound to that
+    /// address and port, or to that port, or to everything, the most specific first. One that
+    /// talks to another peer takes none of them, and leaves them to the next.
+    fn find(&self, local: SocketAddr, remote: SocketAddr) -> Option<Arc<Shared>> {
+        let takes = |socket: &&Arc<Shared>| socket.peer().is_none_or(|peer| peer == remote);
         let bound = self.bound.read().unwrap_or_else(PoisonError::into_inner);
-        if let Some(socket) = bound.get(&(Some(local.ip()), local.port())).or_else(|| bound.get(&(None, local.port()))) {
+        let specific = bound.sockets.get(&(Some(local.ip()), local.port())).filter(takes);
+        if let Some(socket) = specific.or_else(|| bound.sockets.get(&(None, local.port())).filter(takes)) {
             return Some(socket.clone());
         }
         drop(bound);
-        self.any.read().unwrap_or_else(PoisonError::into_inner).clone()
+        self.any.read().unwrap_or_else(PoisonError::into_inner).as_ref().filter(takes).cloned()
     }
 }
 
@@ -324,8 +343,7 @@ pub(crate) fn input(context: &mut Context<'_>, packet: &Packet<'_>) {
     }
     let verify = verify && header.checksum != 0;
     let inner = context.inner;
-    let socket = inner.udp.find(dst).filter(|socket| socket.peer().is_none_or(|peer| peer == src));
-    let Some(socket) = socket else {
+    let Some(socket) = inner.udp.find(dst, src) else {
         if verify && !checksum_ok(packet, &transport[..udp::HEADER_LEN], len, Sum::ZERO.bytes(data)) {
             return context.dropped(DropReason::TransportChecksum);
         }
@@ -364,11 +382,11 @@ pub(crate) fn input(context: &mut Context<'_>, packet: &Packet<'_>) {
 /// that sent it. Returns whether there is such a socket.
 pub(crate) fn error(context: &mut Context<'_>, local: SocketAddr, remote: SocketAddr, signal: Signal) -> bool {
     let inner = context.inner;
-    let Some(socket) = inner.udp.find(local) else { return false };
+    let Some(socket) = inner.udp.find(local, remote) else { return false };
     if let Signal::TooBig { mtu, packet } = signal {
         // The next datagrams to there are cut to what the path takes.
         let mtu = if mtu == 0 { pmtu::plateau(packet) } else { mtu }.max(pmtu::floor(remote.ip()));
-        inner.path_mtus.set(remote.ip(), mtu, context.now);
+        inner.path_mtus.lower(remote.ip(), mtu, context.now);
     }
     // Only a socket that talks to one peer can tell which of its datagrams an error is about.
     if socket.peer() == Some(remote) {
@@ -459,10 +477,16 @@ pub(crate) fn send(context: &mut Context<'_>, socket: &Shared, datagram: &Datagr
                 return Err(Error::MessageTooLong);
             }
             if iface.offload.udp_segments {
-                // One segment that the device cuts into the datagrams.
-                let gso = Gso { kind: GsoKind::Udp, segment_size: size as u16, header_len: 0 };
-                let egress = egress(SmallVec::from_iter([payload.clone()]), payload.len(), Some(gso))?;
-                return ip::send(context, &path, egress);
+                // Segments that the device cuts into the datagrams: as many datagrams in one
+                // as a UDP header can count, and as Linux takes from a device at most.
+                let per = MAX_SEGMENTS.min((0xffff - udp::HEADER_LEN) / size);
+                for piece in (0..payload.len()).step_by(per * size).map(|at| payload.slice(at..(at + per * size).min(payload.len()))) {
+                    let len = piece.len();
+                    let gso = (len > size).then_some(Gso { kind: GsoKind::Udp, segment_size: size as u16, header_len: 0 });
+                    let egress = egress(SmallVec::from_iter([piece]), len, gso)?;
+                    ip::send(context, &path, egress)?;
+                }
+                return Ok(());
             }
             for piece in datagram.segments() {
                 let len = piece.len();

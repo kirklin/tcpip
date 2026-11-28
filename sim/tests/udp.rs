@@ -540,6 +540,75 @@ impl Wake for Woken {
 }
 
 #[test]
+fn a_port_the_stack_chooses_for_every_address_is_bound_on_none() {
+    let script = Script::new();
+    let stack = &script.stack;
+    // Half of the ports the stack chooses from are bound on one address.
+    let on_address: Vec<UdpSocket> = (0..8192).map(|_| stack.udp_bind(Local::Addr(addr("10.0.0.1:0")), UdpOptions::default()).unwrap()).collect();
+    let taken: std::collections::HashSet<u16> = on_address.iter().map(|socket| socket.local_port().unwrap()).collect();
+    let everywhere: Vec<UdpSocket> = (0..64).map(|_| stack.udp_bind(Local::Port(0), UdpOptions::default()).unwrap()).collect();
+    assert!(everywhere.iter().all(|socket| !taken.contains(&socket.local_port().unwrap())));
+}
+
+#[test]
+fn a_socket_that_talks_to_one_peer_leaves_the_others_to_the_socket_on_its_port() {
+    let mut script = Script::new();
+    let exact = script.stack.udp_bind(Local::Addr(addr("10.0.0.1:53")), UdpOptions::default()).unwrap();
+    exact.connect(addr("10.0.0.2:4000"));
+    let port = script.stack.udp_bind(Local::Port(53), UdpOptions::default()).unwrap();
+    script.inject(&udp(addr("10.0.0.3:4000"), addr("10.0.0.1:53"), b"from another"));
+    script.inject(&udp(addr("10.0.0.2:4000"), addr("10.0.0.1:53"), b"from the peer"));
+    script.expect_nothing();
+    assert_eq!(&port.try_recv().unwrap().payload[..], b"from another");
+    assert_eq!(&exact.try_recv().unwrap().payload[..], b"from the peer");
+    assert_eq!((exact.try_recv().err(), port.try_recv().err()), (Some(Error::WouldBlock), Some(Error::WouldBlock)));
+}
+
+#[test]
+fn a_router_is_believed_no_less_than_552_bytes_and_no_error_widens_a_path() {
+    let mut script = Script::new();
+    let peer = addr("192.0.2.9:4000");
+    let socket = script.stack.udp_bind(Local::Port(53), UdpOptions::default()).unwrap();
+    let data = payload(1400);
+    socket.try_send(&[Datagram::to(peer, Bytes::from(data.clone()))]).unwrap();
+    script.collect();
+    let (_, first) = script.next_sent().unwrap();
+    let error = |mtu: u16| {
+        let too_big = icmpv4::Message::DestinationUnreachable { code: icmpv4::unreachable::FRAGMENTATION_NEEDED, mtu };
+        packet::icmpv4(&Ip::new("10.0.0.9".parse().unwrap(), Script::local_v4(), protocol::ICMP), too_big, &first.bytes[..28])
+    };
+    // An error that names a path of 100 bytes, as anyone may send who knows of the port.
+    script.inject(&error(100));
+    socket.try_send(&[Datagram::to(peer, Bytes::from(data.clone()))]).unwrap();
+    let (_, sizes) = reassembled(&mut script);
+    assert_eq!(sizes, [548, 548, 372]);
+    // One that names a wider path does not make it wider.
+    script.inject(&error(1400));
+    socket.try_send(&[Datagram::to(peer, Bytes::from(data))]).unwrap();
+    let (_, sizes) = reassembled(&mut script);
+    assert_eq!(sizes, [548, 548, 372]);
+}
+
+#[test]
+fn a_device_gets_no_more_than_64_datagrams_in_one_segment() {
+    let offload = Offload { tcp_segments: true, udp_segments: true, checksum: true };
+    let mut script = Script::with(Interface::ip().offload(offload));
+    let socket = script.stack.udp_bind(Local::Port(53), UdpOptions::default()).unwrap();
+    let data = payload(100 * 150);
+    socket.try_send(&[Datagram { segment_size: Some(100), ..Datagram::to(addr("10.0.0.2:4000"), Bytes::from(data.clone())) }]).unwrap();
+    script.collect();
+    let mut carried = Vec::new();
+    let mut counts = Vec::new();
+    while let Some((_, segment)) = script.next_sent() {
+        let Transport::Udp(_, _, piece) = segment.parse().transport else { panic!() };
+        counts.push(piece.len().div_ceil(100));
+        carried.extend(piece);
+    }
+    assert_eq!(counts, [64, 64, 22]);
+    assert!(carried == data);
+}
+
+#[test]
 fn a_router_that_says_a_datagram_is_too_big_makes_the_next_ones_go_in_smaller_packets() {
     let mut script = Script::new();
     let peer = addr("192.0.2.9:4000");

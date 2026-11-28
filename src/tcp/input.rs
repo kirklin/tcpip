@@ -94,7 +94,7 @@ pub(crate) fn signal(context: &mut Context<'_>, conn: &mut Tcb, signal: Signal) 
             conn.update_mss();
             // Once what the router said is old, the connection looks whether it still holds.
             conn.search = Some(Search::new(mtu, ceiling, context.now + pmtu::KEPT));
-            context.inner.path_mtus.set(remote, mtu, context.now);
+            context.inner.path_mtus.lower(remote, mtu, context.now);
             // What is on its way in packets of the old size goes again in smaller ones. The
             // path is not congested for that: the window stays.
             recovery::send_again(conn, context.now);

@@ -257,11 +257,10 @@ fn a_router_that_names_no_size_means_the_next_one_down() {
     // next that exist.
     script.inject(&about(&first, too_big(0)));
     assert_eq!((stream.info().path_mtu, stream.info().mss), (1492, 1452));
-    // No path takes less than 68 bytes, whatever a router says.
+    // A router is not believed below 552 bytes, whatever it says, as Linux believes it.
     let (_, again) = script.next_sent().unwrap();
     script.inject(&about(&again, too_big(40)));
-    assert_eq!(stream.info().path_mtu, 68);
-    assert_eq!(stream.info().mss, 48, "the smallest segments a connection sends");
+    assert_eq!((stream.info().path_mtu, stream.info().mss), (552, 512));
 }
 
 #[test]

@@ -17,6 +17,10 @@ use crate::time::Instant;
 /// The smallest packets every IPv4 and every IPv6 path takes: no path MTU is below these.
 pub(crate) const MIN_V4: usize = 68;
 pub(crate) const MIN_V6: usize = 1280;
+/// The least that a router is believed to say an IPv4 path takes, as Linux believes it
+/// (`min_pmtu`): an error that names less is taken to name this much, so that one forged
+/// error does not have the packets to a host cut to nothing.
+const TOLD_V4: usize = 552;
 
 /// For how long what a router said about a path counts, and how long a search that has
 /// found its size rests before it looks for a larger one (RFC 1191, section 6.3).
@@ -52,9 +56,9 @@ pub(crate) fn plateau(packet: usize) -> usize {
     PLATEAUS.iter().copied().find(|size| *size < packet).unwrap_or(MIN_V4)
 }
 
-/// The smallest path MTU of the family of `addr`.
+/// The smallest path MTU of the family of `addr` that a router is believed to say.
 pub(crate) fn floor(addr: IpAddr) -> usize {
-    if addr.is_ipv4() { MIN_V4 } else { MIN_V6 }
+    if addr.is_ipv4() { TOLD_V4 } else { MIN_V6 }
 }
 
 /// What a stack remembers about the paths to destinations.
@@ -90,6 +94,14 @@ impl Cache {
             }
         }
         self.paths.insert(dst, (mtu, now + KEPT));
+    }
+
+    /// Notes what a router said: the path to `dst` takes packets of `mtu` bytes at most. A
+    /// path that is known to take less already stays as it is: no error makes a path wider.
+    pub fn lower(&mut self, dst: IpAddr, mtu: usize, now: Instant) {
+        if self.get(dst, now).is_none_or(|known| mtu < known) {
+            self.set(dst, mtu, now);
+        }
     }
 
     /// Notes that the path to `dst` takes what the interface takes.
@@ -129,6 +141,11 @@ impl Paths {
     /// Notes that the path to `dst` takes packets of `mtu` bytes at most.
     pub fn set(&self, dst: IpAddr, mtu: usize, now: Instant) {
         self.with(|cache| cache.set(dst, mtu, now));
+    }
+
+    /// [`Cache::lower`].
+    pub fn lower(&self, dst: IpAddr, mtu: usize, now: Instant) {
+        self.with(|cache| cache.lower(dst, mtu, now));
     }
 
     /// Notes that the path to `dst` takes what the interface takes.
