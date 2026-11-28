@@ -160,47 +160,78 @@ impl Neighbor {
 
 }
 
+/// The neighbors of an interface, and until when there is no room for more of them.
+struct Entries {
+    neighbors: HashMap<IpAddr, Arc<Neighbor>, Key>,
+    full_until: Instant,
+}
+
 /// The neighbors of an interface.
 pub(crate) struct Cache {
-    entries: RwLock<HashMap<IpAddr, Arc<Neighbor>, Key>>,
+    entries: RwLock<Entries>,
 }
 
 impl Cache {
     pub fn new(key: Key) -> Cache {
-        Cache { entries: RwLock::new(HashMap::with_hasher(key)) }
+        Cache { entries: RwLock::new(Entries { neighbors: HashMap::with_hasher(key), full_until: Instant::ZERO }) }
     }
 
     /// The entry of a neighbor, if there is one.
     pub fn get(&self, addr: IpAddr) -> Option<Arc<Neighbor>> {
-        self.entries.read().unwrap_or_else(PoisonError::into_inner).get(&addr).cloned()
+        self.entries.read().unwrap_or_else(PoisonError::into_inner).neighbors.get(&addr).cloned()
     }
 
-    /// The entry of a neighbor; a new one if there was none. Over the limit, the entry that
-    /// was used least lately and has nothing waiting makes room.
-    pub fn entry(&self, addr: IpAddr, now: Instant) -> Arc<Neighbor> {
+    /// The entry of a neighbor; a new one if there was none. At the limit, an eighth of the
+    /// entries that have nothing waiting make room, those used least lately: what it takes
+    /// to find them is spread over the entries that come after. Where every entry has packets
+    /// waiting for its neighbor to answer, as when the hosts of a large prefix are tried one
+    /// after another, no entry is made for a while (RFC 6583, section 7.1).
+    pub fn entry(&self, addr: IpAddr, now: Instant) -> Option<Arc<Neighbor>> {
         if let Some(neighbor) = self.get(addr) {
-            return neighbor;
+            return Some(neighbor);
         }
         let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
-        if let Some(neighbor) = entries.get(&addr) {
-            return neighbor.clone();
+        if let Some(neighbor) = entries.neighbors.get(&addr) {
+            return Some(neighbor.clone());
         }
-        if entries.len() >= LIMIT {
-            let idle = entries.values().filter(|neighbor| neighbor.state().parked.is_empty()).min_by_key(|neighbor| neighbor.used.load(Ordering::Relaxed)).map(|neighbor| neighbor.addr);
-            if let Some(oldest) = idle
-                && let Some(removed) = entries.remove(&oldest)
-            {
-                removed.gone.store(true, Ordering::Release);
+        if entries.neighbors.len() >= LIMIT {
+            if entries.full_until > now {
+                return None;
+            }
+            let mut idle: Vec<(u64, IpAddr)> =
+                entries.neighbors.values().filter(|neighbor| neighbor.state().parked.is_empty()).map(|neighbor| (neighbor.used.load(Ordering::Relaxed), neighbor.addr)).collect();
+            if idle.is_empty() {
+                entries.full_until = now + RETRANS;
+                return None;
+            }
+            let count = idle.len().min(LIMIT / 8);
+            if count < idle.len() {
+                idle.select_nth_unstable(count);
+            }
+            for (_, oldest) in &idle[..count] {
+                if let Some(removed) = entries.neighbors.remove(oldest) {
+                    removed.gone.store(true, Ordering::Release);
+                }
             }
         }
         let neighbor = Arc::new(Neighbor::new(addr, now));
-        entries.insert(addr, neighbor.clone());
-        neighbor
+        entries.neighbors.insert(addr, neighbor.clone());
+        Some(neighbor)
+    }
+
+    /// Takes the entry of a neighbor that never answered out: it holds nothing worth the
+    /// room.
+    fn remove(&self, neighbor: &Arc<Neighbor>) {
+        let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
+        if entries.neighbors.get(&neighbor.addr).is_some_and(|known| Arc::ptr_eq(known, neighbor)) {
+            entries.neighbors.remove(&neighbor.addr);
+            neighbor.gone.store(true, Ordering::Release);
+        }
     }
 
     /// How many neighbors are remembered.
     pub fn len(&self) -> usize {
-        self.entries.read().unwrap_or_else(PoisonError::into_inner).len()
+        self.entries.read().unwrap_or_else(PoisonError::into_inner).neighbors.len()
     }
 }
 
@@ -235,13 +266,20 @@ pub(crate) fn transmit(context: &mut Context<'_>, path: &ip::Path, port: usize, 
     let link = iface.state.link.as_ref().expect("an Ethernet interface has a link");
     let now = context.now;
     // The entry that whoever sends keeps with its path, unless the interface has let it go.
-    let neighbor = path.neighbor.get_or_init(|| link.neighbors.entry(path.next_hop, now));
     let fresh;
-    let neighbor = if neighbor.is_gone() {
-        fresh = link.neighbors.entry(path.next_hop, now);
-        &fresh
-    } else {
-        neighbor
+    let neighbor = match path.neighbor.get() {
+        Some(neighbor) if !neighbor.is_gone() => neighbor,
+        kept => {
+            let Some(found) = link.neighbors.entry(path.next_hop, now) else {
+                // No room to remember another neighbor.
+                return context.dropped(DropReason::Neighbor);
+            };
+            if kept.is_none() {
+                let _ = path.neighbor.set(found.clone());
+            }
+            fresh = found;
+            &fresh
+        }
     };
     neighbor.used.store(now.as_nanos(), Ordering::Relaxed);
     if let Some(dst) = neighbor.link() {
@@ -345,11 +383,12 @@ pub(crate) fn send_ndp(context: &mut Context<'_>, iface: &Arc<Iface>, src: Ipv6A
 fn learn(context: &mut Context<'_>, iface: &Arc<Iface>, addr: IpAddr, link: Address, solicited: bool, overriding: bool, create: bool) {
     let cache = &iface.state.link.as_ref().expect("an Ethernet interface has a link").neighbors;
     let now = context.now;
-    let neighbor = match cache.get(addr) {
-        Some(neighbor) => neighbor,
+    let found = match cache.get(addr) {
+        Some(neighbor) => Some(neighbor),
         None if create => cache.entry(addr, now),
-        None => return,
+        None => None,
     };
+    let Some(neighbor) = found else { return };
     let known = neighbor.link();
     if known.is_some_and(|known| known != link) && !overriding {
         return;
@@ -401,7 +440,7 @@ pub(crate) fn expire(context: &mut Context<'_>, iface: &Arc<Iface>, addr: IpAddr
             solicit(context, iface, addr, known);
         }
         Phase::Incomplete | Phase::Probe => {
-            // Nobody answers: the address is forgotten, and whoever sent what waited for it
+            // Nobody answers: the neighbor is forgotten, and whoever sent what waited for it
             // is told that the host cannot be reached.
             state.phase = Phase::Idle;
             state.due = None;
@@ -410,6 +449,7 @@ pub(crate) fn expire(context: &mut Context<'_>, iface: &Arc<Iface>, addr: IpAddr
             drop(state);
             neighbor.link.store(0, Ordering::Release);
             neighbor.confirmed.store(0, Ordering::Release);
+            link.neighbors.remove(&neighbor);
             for waiting in parked {
                 context.inner.memory.release(waiting.charge as u64);
                 context.dropped(DropReason::Neighbor);
@@ -542,5 +582,62 @@ pub(crate) fn ndp_input(context: &mut Context<'_>, packet: &Packet<'_>, message:
             }
             super::router::input(context, packet, message);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+    use crate::random::Keys;
+
+    fn host(index: u32) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + index))
+    }
+
+    fn park(neighbor: &Neighbor) {
+        let packet = Queued { head: SmallVec::new(), body: SmallVec::new(), checksum: Checksum::Valid, gso: None, charge: 0, owner: None };
+        neighbor.state().parked.push_back(Parked { packet, port: 0, counted: false, sender: Sender::Stack, charge: 0 });
+    }
+
+    #[test]
+    fn at_the_limit_the_neighbors_used_least_lately_make_room_an_eighth_at_a_time() {
+        let cache = Cache::new(Keys::new([2; 32]).tables);
+        let now = Instant::from_secs(10);
+        for index in 0..LIMIT as u32 {
+            cache.entry(host(index), now).unwrap().used.store(u64::from(index), Ordering::Relaxed);
+        }
+        // The one used least lately has a packet waiting for it.
+        park(&cache.get(host(0)).unwrap());
+        let evicted = cache.get(host(1)).unwrap();
+        assert!(cache.entry(host(5000), now).is_some());
+        assert_eq!(cache.len(), LIMIT - LIMIT / 8 + 1);
+        assert!(cache.get(host(0)).is_some(), "what has a packet waiting stays");
+        assert!(cache.get(host(1)).is_none() && cache.get(host(LIMIT as u32 / 8)).is_none());
+        assert!(cache.get(host(LIMIT as u32 / 8 + 1)).is_some());
+        assert!(evicted.is_gone(), "whoever holds it looks again");
+    }
+
+    #[test]
+    fn neighbors_that_all_have_packets_waiting_leave_no_room_for_a_while() {
+        let cache = Cache::new(Keys::new([2; 32]).tables);
+        let now = Instant::from_secs(10);
+        for index in 0..LIMIT as u32 {
+            park(&cache.entry(host(index), now).unwrap());
+        }
+        assert!(cache.entry(host(5000), now).is_none());
+        assert_eq!(cache.len(), LIMIT);
+        // One has nothing waiting any more: it makes room, once a while has passed.
+        let idle = cache.get(host(7)).unwrap();
+        idle.state().parked.clear();
+        assert!(cache.entry(host(5000), now + RETRANS / 2).is_none());
+        assert!(cache.entry(host(5000), now + RETRANS).is_some());
+        assert_eq!((cache.len(), idle.is_gone()), (LIMIT, true));
+        // One that is given up leaves room at once.
+        let given_up = cache.get(host(8)).unwrap();
+        cache.remove(&given_up);
+        assert_eq!((cache.len(), given_up.is_gone()), (LIMIT - 1, true));
+        assert!(cache.entry(host(5001), now + RETRANS).is_some());
     }
 }

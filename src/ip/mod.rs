@@ -580,8 +580,9 @@ impl Path {
         if self.neighbor.get().is_none()
             && let Some(link) = self.interface.state.link.as_ref()
             && link::neighbor::fixed(&self.interface, self.next_hop).is_none()
+            && let Some(neighbor) = link.neighbors.entry(self.next_hop, now)
         {
-            self.neighbor.get_or_init(|| link.neighbors.entry(self.next_hop, now));
+            let _ = self.neighbor.set(neighbor);
         }
     }
 
