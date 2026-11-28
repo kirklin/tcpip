@@ -186,7 +186,7 @@ fn a_segment_with_an_old_timestamp_is_dropped() {
 
 #[test]
 fn a_segment_without_a_timestamp_is_dropped_once_both_ends_use_them() {
-    let (mut script, mut peer, stream) = Script::established_with(ListenOptions::default(), |peer| peer.timestamps = true);
+    let (mut script, peer, stream) = Script::established_with(ListenOptions::default(), |peer| peer.timestamps = true);
     let mut bare = peer.segment(&script, ACK | PSH, b"no stamp");
     bare.options.timestamp = None;
     script.inject(&bare.build());
