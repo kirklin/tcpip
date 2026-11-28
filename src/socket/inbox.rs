@@ -10,7 +10,7 @@ use crate::sync::{Mutex, MutexGuard};
 
 struct Queue<T> {
     /// Each item with the memory that is counted for it.
-    items: VecDeque<(T, u32)>,
+    items: VecDeque<(T, usize)>,
     memory: usize,
     waker: Option<Waker>,
     closed: bool,
@@ -42,7 +42,7 @@ impl<T> Inbox<T> {
         }
         queue.memory += charge;
         memory.charge(charge as u64);
-        queue.items.push_back((item, charge as u32));
+        queue.items.push_back((item, charge));
         wakers.extend(queue.waker.take());
         true
     }
@@ -61,8 +61,8 @@ impl<T> Inbox<T> {
         let mut queue = self.queue();
         match queue.items.pop_front() {
             Some((item, charge)) => {
-                queue.memory -= charge as usize;
-                memory.release(u64::from(charge));
+                queue.memory -= charge;
+                memory.release(charge as u64);
                 Some(item)
             }
             None => {
@@ -79,7 +79,7 @@ impl<T> Inbox<T> {
         let count = queue.items.len().min(most);
         let mut released = 0;
         for (item, charge) in queue.items.drain(..count) {
-            released += charge as usize;
+            released += charge;
             out.push(item);
         }
         queue.memory -= released;
@@ -159,5 +159,19 @@ mod tests {
         assert_eq!((inbox.len(), memory.used()), (0, 0));
         assert!(!inbox.push(&memory, 6, 1, &mut wakers));
         assert_eq!(count.0.load(Ordering::Relaxed), 0, "the wakers that were handed out are the caller's to wake");
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn an_item_is_counted_for_all_of_its_memory() {
+        let memory = Memory::new(u64::MAX);
+        let inbox: Inbox<u32> = Inbox::new(1 << 20);
+        // An item in memory of more than four gigabytes, as a device may hand one over.
+        let huge = (u32::MAX as usize) + 4097;
+        assert!(inbox.push(&memory, 1, huge, &mut Vec::new()));
+        assert_eq!(memory.used(), huge as u64);
+        assert_eq!(inbox.pop(&memory, None), Some(1));
+        assert_eq!(memory.used(), 0);
+        assert!(inbox.push(&memory, 2, 10, &mut Vec::new()), "the queue is empty again");
     }
 }

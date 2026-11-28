@@ -205,8 +205,12 @@ pub struct Chunk {
 
 impl Chunk {
     /// A piece that is counted by its own length, such as bytes an application handed in.
+    ///
+    /// # Panics
+    ///
+    /// When the piece holds four gigabytes or more.
     pub fn plain(bytes: Bytes) -> Chunk {
-        let charge = bytes.len() as u32;
+        let charge = u32::try_from(bytes.len()).expect("a piece holds less than four gigabytes");
         Chunk { bytes, charge }
     }
 
