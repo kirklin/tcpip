@@ -519,6 +519,70 @@ fn an_ipv6_address_is_asked_for_before_it_is_used() {
 }
 
 #[test]
+fn a_question_of_its_own_that_the_link_brings_back_is_no_other_host() {
+    let mut script = Script::with_stack(tcpip::Stack::builder().seed([10; 32]), Interface::ethernet(OWN));
+    let own: Ipv6Addr = Script::LOCAL_V6.parse().unwrap();
+    script.sleep(Duration::from_millis(100));
+    // A bridge sends the interface's own question back to it, from its own hardware address.
+    let group = ndp::solicited_node(own);
+    let probe = ndp::Message::NeighborSolicit { target: own, options: ndp::Options::default() };
+    script.inject(&packet::in_frame(Address::of_ipv6_group(group), OWN, &packet::ndp(Ipv6Addr::UNSPECIFIED, group, &probe)));
+    assert_eq!(drops(&script, DropReason::LinkAddress), 1);
+    script.sleep(Duration::from_secs(5));
+    assert_eq!(script.interface.address_status(own.into()), Some(AddressStatus::Assigned));
+}
+
+#[test]
+fn a_neighbor_is_never_taken_to_have_a_hardware_address_of_many() {
+    let mut script = script();
+    let peer: Ipv6Addr = Script::PEER_V6.parse().unwrap();
+    let socket = script.stack.udp_bind(Local::Port(53), UdpOptions::default()).unwrap();
+    socket.try_send(&[Datagram::to(addr("[fd00::2]:4000"), Bytes::from_static(b"hello"))]).unwrap();
+    let (asker, _, _) = ndp_of(&frames(&mut script)[0]);
+    let IpAddr::V6(asker) = asker else { panic!() };
+    // Answers that name a group, or name no address for a neighbor whose address is not
+    // known, say nothing.
+    for target_link in [Some(Address::BROADCAST), Some(Address([0x33, 0x33, 0, 0, 0, 1])), None] {
+        let advert = ndp::Message::NeighborAdvert { router: false, solicited: true, overriding: true, target: peer, options: ndp::Options { target_link, ..ndp::Options::default() } };
+        script.inject(&packet::in_frame(OWN, PEER, &packet::ndp(peer, asker, &advert)));
+        assert!(frames(&mut script).is_empty(), "{target_link:?}");
+    }
+    // The answer that names the neighbor's own lets the datagram out.
+    let advert = ndp::Message::NeighborAdvert { router: false, solicited: true, overriding: true, target: peer, options: ndp::Options { target_link: Some(PEER), ..ndp::Options::default() } };
+    script.inject(&packet::in_frame(OWN, PEER, &packet::ndp(peer, asker, &advert)));
+    assert_eq!(frames(&mut script)[0].0.dst, PEER);
+}
+
+#[test]
+fn an_advertisement_of_a_router_that_is_not_on_the_link_teaches_nothing() {
+    let mut script = Script::with(Interface::ethernet(OWN).conflict_detection(false).accept_router_advertisements(true));
+    script.sleep(Duration::from_secs(3));
+    frames(&mut script);
+    // From an address that is not one on the link.
+    let router: Ipv6Addr = "fd00::fe".parse().unwrap();
+    let router_mac = Address([2, 0, 0, 0, 0, 0xfe]);
+    let message = ndp::Message::RouterAdvert { hop_limit: 64, managed: false, other: false, lifetime: 1800, reachable_time: 0, retransmit_time: 0, options: ndp::Options { source_link: Some(router_mac), ..ndp::Options::default() } };
+    script.inject(&packet::in_frame(Address([0x33, 0x33, 0, 0, 0, 1]), router_mac, &packet::ndp(router, "ff02::1".parse().unwrap(), &message)));
+    assert_eq!(drops(&script, DropReason::IpSource), 1);
+    // Its hardware address is not known for it: a datagram to it asks for it first.
+    let socket = script.stack.udp_bind(Local::Port(53), UdpOptions::default()).unwrap();
+    socket.try_send(&[Datagram::to(addr("[fd00::fe]:4000"), Bytes::from_static(b"hello"))]).unwrap();
+    let sent = frames(&mut script);
+    assert!(matches!(ndp_of(&sent[0]).2, ndp::Message::NeighborSolicit { .. }));
+}
+
+#[test]
+fn a_question_from_an_address_no_host_can_have_is_not_answered() {
+    let mut script = script();
+    for sender in ["10.0.0.255", "255.255.255.255", "224.0.0.1", "127.0.0.1"] {
+        let request = arp_packet(arp::Operation::Request, (PEER, sender), (Address::default(), "10.0.0.1"));
+        script.inject(&packet::arp(Address::BROADCAST, &request));
+    }
+    assert!(frames(&mut script).is_empty());
+    assert_eq!(drops(&script, DropReason::IpSource), 4);
+}
+
+#[test]
 fn an_ipv6_address_that_another_host_has_is_not_used() {
     for by_question in [false, true] {
         let mut script = Script::with_stack(tcpip::Stack::builder().seed([10; 32]), Interface::ethernet(OWN));

@@ -497,7 +497,13 @@ pub(crate) fn arp_input(context: &mut Context<'_>, iface: &Arc<Iface>, port: usi
     if super::address::arp_seen(context, iface, &packet) {
         return;
     }
-    let sender = (!packet.sender_protocol.is_unspecified()).then_some(IpAddr::V4(packet.sender_protocol));
+    // A sender of no address asks whether one is free; one of many, or of the loopback
+    // network, is no neighbor to remember.
+    let address = packet.sender_protocol;
+    if !address.is_unspecified() && (!crate::address::valid_source_v4(address, false) || context.config.is_broadcast(address)) {
+        return context.dropped(DropReason::IpSource);
+    }
+    let sender = (!address.is_unspecified()).then_some(IpAddr::V4(address));
     let for_us = answers_for(iface, IpAddr::V4(packet.target_protocol), sender);
     if let Some(sender) = sender {
         // What is known about the sender is brought up to date; it becomes known if it
@@ -523,6 +529,17 @@ pub(crate) fn ndp_input(context: &mut Context<'_>, packet: &Packet<'_>, message:
     let iface = packet.iface;
     let (IpAddr::V6(src), IpAddr::V6(dst)) = (packet.src, packet.dst) else { return };
     let own = iface.link_address().expect("an Ethernet interface has a hardware address");
+    // A frame of this interface that the link brought back, as a bridge may: what it asks is
+    // this interface's own question. And no hardware address that a message names is that
+    // of a group, nor this interface's own.
+    let options = match message {
+        ndp::Message::NeighborSolicit { options, .. } | ndp::Message::NeighborAdvert { options, .. } => options,
+        ndp::Message::RouterSolicit { options } | ndp::Message::RouterAdvert { options, .. } => options,
+    };
+    let mut named = [options.source_link, options.target_link].into_iter().flatten();
+    if packet.link_src == Some(own) || named.any(|link| !link.is_unicast() || link == own) {
+        return context.dropped(DropReason::LinkAddress);
+    }
     match message {
         ndp::Message::NeighborSolicit { target, options } => {
             // One from the unspecified address is a host looking whether the address is
@@ -553,9 +570,12 @@ pub(crate) fn ndp_input(context: &mut Context<'_>, packet: &Packet<'_>, message:
                 return context.dropped(DropReason::TransportHeader);
             }
             super::address::advert_seen(context, iface, *target);
-            let Some(link) = options.target_link.or(packet.link_src) else { return };
             let cache = &iface.state.link.as_ref().expect("an Ethernet interface has a link").neighbors;
             let Some(neighbor) = cache.get(IpAddr::V6(*target)) else { return };
+            // One that names no hardware address speaks of the one that is known; for a
+            // neighbor whose address is not known yet it says nothing (RFC 4861, section
+            // 7.2.5).
+            let Some(link) = options.target_link.or_else(|| neighbor.link()) else { return };
             // An advertisement that may not replace the address that is known says at most
             // that this address is in doubt (RFC 4861, section 7.2.5).
             let known = neighbor.link();
@@ -571,6 +591,11 @@ pub(crate) fn ndp_input(context: &mut Context<'_>, packet: &Packet<'_>, message:
             }
         }
         ndp::Message::RouterSolicit { options } | ndp::Message::RouterAdvert { options, .. } => {
+            // A router advertises from its address on the link; an advertisement from
+            // elsewhere is no advertisement, and teaches nothing (RFC 4861, section 6.1.2).
+            if matches!(message, ndp::Message::RouterAdvert { .. }) && !crate::address::is_link_local_v6(src) {
+                return context.dropped(DropReason::IpSource);
+            }
             // Whoever says what its hardware address is, is remembered by it.
             if let (false, Some(link)) = (src.is_unspecified(), options.source_link) {
                 learn(context, iface, IpAddr::V6(src), link, false, true, true);

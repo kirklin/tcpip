@@ -349,8 +349,12 @@ fn heard(iface: &Iface, group: IpAddr) {
     }
 }
 
-/// Takes an IGMP message.
+/// Takes an IGMP message. It counts only if it has never left its link: every IGMP message
+/// is sent with one hop to go (RFC 2236, section 2; RFC 3376, section 4).
 pub(crate) fn igmp_input(context: &mut Context<'_>, packet: &Packet<'_>) {
+    if packet.hop_limit != 1 {
+        return context.dropped(DropReason::IcmpIgnored);
+    }
     let message = match igmp::Message::parse(packet.payload()) {
         Ok(Some(message)) => message,
         Ok(None) => return context.dropped(DropReason::IcmpIgnored),
@@ -373,8 +377,9 @@ pub(crate) fn igmp_input(context: &mut Context<'_>, packet: &Packet<'_>) {
     }
 }
 
-/// Takes an MLD message. It counts only if it comes from an address on the link (RFC 3810,
-/// section 5.1.14).
+/// Takes an MLD message. It counts only if it has never left its link: it comes with one hop
+/// to go, from an address on the link, or from none for a report of a host that has none yet
+/// (RFC 2710, section 3; RFC 3810, sections 5.1.14 and 5.2.13).
 pub(crate) fn mld_input(context: &mut Context<'_>, packet: &Packet<'_>) {
     let IpAddr::V6(src) = packet.src else { return };
     let message = match mld::Message::parse(packet.payload()) {
@@ -382,11 +387,12 @@ pub(crate) fn mld_input(context: &mut Context<'_>, packet: &Packet<'_>) {
         Ok(None) => return context.dropped(DropReason::IcmpIgnored),
         Err(_) => return context.dropped(DropReason::TransportHeader),
     };
+    let query = matches!(message, mld::Message::Query { .. });
+    if packet.hop_limit != 1 || !(is_link_local_v6(src) || (src.is_unspecified() && !query)) {
+        return context.dropped(DropReason::IcmpIgnored);
+    }
     match message {
         mld::Message::Query { version2, max_response, group } => {
-            if !is_link_local_v6(src) {
-                return context.dropped(DropReason::IcmpIgnored);
-            }
             let group = (!group.is_unspecified()).then_some(IpAddr::V6(group));
             asked(context, packet.iface, true, group, max_response, (!version2).then_some(false));
         }

@@ -151,6 +151,29 @@ fn queries_that_ask_for_answers_later_and_at_once_leave_no_timers_behind() {
 }
 
 #[test]
+fn a_query_that_has_left_its_link_is_not_believed() {
+    let mut script = Script::new();
+    script.interface.join_group("239.1.2.3".parse().unwrap()).unwrap();
+    script.sleep(Duration::from_secs(2));
+    igmp_sent(&mut script);
+    // A query of the first version that a router has passed on: one hop more than a query
+    // has. The interface goes on speaking the current version.
+    let query = igmp::Message::Query { version: igmp::Version::V1, max_response: Duration::from_secs(10), group: Ipv4Addr::UNSPECIFIED };
+    let mut passed_on = from_router("224.0.0.1", &query);
+    passed_on[8] = 2;
+    passed_on[10..12].copy_from_slice(&[0, 0]);
+    let checksum = xtun_wire::checksum::Sum::ZERO.bytes(&passed_on[..20]).checksum();
+    passed_on[10..12].copy_from_slice(&checksum.to_be_bytes());
+    script.inject(&passed_on);
+    assert_eq!(drops(&script, DropReason::IcmpIgnored), 1);
+    script.sleep(Duration::from_secs(11));
+    assert!(igmp_sent(&mut script).is_empty());
+    script.interface.join_group("239.4.5.6".parse().unwrap()).unwrap();
+    let sent = igmp_sent(&mut script);
+    assert_eq!(sent[0].2, igmp::Message::Report3 { records: vec![record(igmp::CHANGE_TO_EXCLUDE, "239.4.5.6")] });
+}
+
+#[test]
 fn a_router_of_the_older_version_is_answered_in_its_version() {
     let mut script = Script::new();
     for group in ["239.1.2.3", "239.4.5.6"] {
@@ -164,7 +187,9 @@ fn a_router_of_the_older_version_is_answered_in_its_version() {
     let other = igmp::Message::Report { version: igmp::Version::V2, group: "239.4.5.6".parse().unwrap() };
     let mut body = Vec::new();
     other.emit(&mut body);
-    script.inject(&Ip::new("10.0.0.7".parse().unwrap(), "239.4.5.6".parse().unwrap(), protocol::IGMP).build(&body));
+    let mut ip = Ip::new("10.0.0.7".parse().unwrap(), "239.4.5.6".parse().unwrap(), protocol::IGMP);
+    ip.hop_limit = 1;
+    script.inject(&ip.build(&body));
     script.sleep(Duration::from_secs(11));
     let sent = igmp_sent(&mut script);
     assert_eq!(sent.len(), 1);
