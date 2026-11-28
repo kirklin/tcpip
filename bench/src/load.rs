@@ -1,5 +1,6 @@
 //! The load a kernel puts on the servers of `serve`, through its own sockets.
 //!
+//! ```text
 //!   load up <address> <seconds> <connections>      writes to the sink, prints Gbit/s in total
 //!   load down <address> <seconds> <connections>    reads from the source, prints Gbit/s in total
 //!   load connect <address> <seconds> <at once>     opens and closes connections to the sink,
@@ -12,6 +13,7 @@
 //!   load udp <address> <seconds> <size>            four senders of datagrams of <size> bytes to
 //!                                                  the sink for datagrams, as fast as they go;
 //!                                                  prints how many a second the sink received
+//! ```
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;

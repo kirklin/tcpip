@@ -400,7 +400,7 @@ mod tests {
         shard.schedule(&mut conn);
         let mut now = start;
         for _ in 0..1000 {
-            now = now + Duration::from_millis(50);
+            now += Duration::from_millis(50);
             conn.timers.delayed_ack = Some(now + Duration::from_millis(40));
             shard.schedule(&mut conn);
             fire(&mut shard, &mut conn, now + Duration::from_millis(40));

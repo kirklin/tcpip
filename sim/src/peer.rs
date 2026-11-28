@@ -111,7 +111,7 @@ impl Peer {
         Peer::new(&format!("{}:40000", Script::PEER_V4), &format!("{}:{port}", Script::LOCAL_V4))
     }
 
-    /// A peer at [fd00::2]:40000 of a connection to or from port `port` of the stack of a
+    /// A peer at `[fd00::2]:40000` of a connection to or from port `port` of the stack of a
     /// script.
     pub fn v6(port: u16) -> Peer {
         Peer::new(&format!("[{}]:40000", Script::PEER_V6), &format!("[{}]:{port}", Script::LOCAL_V6))

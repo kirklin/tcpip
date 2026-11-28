@@ -1,6 +1,8 @@
 //! Servers on the stack, reached by the kernel over an xtun interface.
 //!
+//! ```text
 //!   serve [--offload on|off] [--queues N] [--writers N]
+//! ```
 //!
 //! `--writers` says how many tasks write to each queue of the interface at the same time: as
 //! many as the machine has processors for each queue, unless it says otherwise.
@@ -59,8 +61,8 @@ fn options() -> Options {
 /// the standard library takes from the system for its hash tables.
 fn seed() -> [u8; 32] {
     let mut seed = [0u8; 32];
-    for (index, part) in seed.chunks_exact_mut(8).enumerate() {
-        part.copy_from_slice(&RandomState::new().hash_one(index).to_le_bytes());
+    for (index, part) in seed.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        *part = RandomState::new().hash_one(index).to_le_bytes();
     }
     seed
 }

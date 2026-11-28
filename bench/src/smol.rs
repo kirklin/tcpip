@@ -1,6 +1,8 @@
 //! The servers of `serve` on smoltcp, for measuring both the same way.
 //!
+//! ```text
 //!   smol [--sinks N] [--sources N]
+//! ```
 //!
 //! The interface `bench0` has 10.80.0.1/24 for the kernel; smoltcp has 10.80.0.2. A socket of
 //! smoltcp is one connection with buffers of a fixed size, and every poll looks at every
